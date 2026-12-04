@@ -1,3 +1,5 @@
+use crate::presentation::instrument::InstrumentType;
+use crate::presentation::market::MarketState;
 use crate::presentation::order::Status;
 use pretty_simple_display::{DebugPretty, DisplaySimple};
 use regex::Regex;
@@ -262,6 +264,186 @@ where
     Ok(opt.unwrap_or(Status::Open))
 }
 
+/// Lenient decoders for IG market blocks (`market` in `GET /positions`,
+/// `marketData` in `GET /workingorders`).
+///
+/// IG sends some of these fields as `null`, omits them, or sends an integral
+/// float where an integer is documented. One odd field must not make the whole
+/// response undecodable, so each helper below maps `null` (and, paired with
+/// `#[serde(default)]`, an absent key) to a documented default, accepts a
+/// numeric string, and logs a warning before falling back to the default for
+/// a value of any other shape. They rely on `serde_json::Value`, so they are
+/// meant for self-describing formats (JSON).
+fn lenient_value<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<serde_json::Value>::deserialize(deserializer)
+}
+
+/// `f64` from a number or a finite numeric string; `null`, absent or anything
+/// else (including `"NaN"` / `"inf"`) is `0.0`.
+pub(crate) fn deserialize_lenient_f64<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(match lenient_value(deserializer)? {
+        None | Some(serde_json::Value::Null) => 0.0,
+        Some(serde_json::Value::Number(n)) => n.as_f64().unwrap_or(0.0),
+        Some(serde_json::Value::String(s)) => match s.trim().parse::<f64>() {
+            Ok(v) if v.is_finite() => v,
+            _ => {
+                warn!("non-numeric value {s:?} for a numeric market field; decoding as 0.0");
+                0.0
+            }
+        },
+        Some(other) => {
+            warn!("unexpected value {other} for a numeric market field; decoding as 0.0");
+            0.0
+        }
+    })
+}
+
+/// An integral, finite float inside the exactly representable range as `i64`.
+fn integral_f64_to_i64(f: f64) -> Option<i64> {
+    const MAX_EXACT: f64 = 9_007_199_254_740_992.0; // 2^53
+    if f.is_finite() && f.trunc() == f && f.abs() <= MAX_EXACT {
+        Some(f as i64)
+    } else {
+        None
+    }
+}
+
+/// Converts a JSON value to an integer: integers as is, integral floats
+/// (`1.0`) and integer strings accepted, anything else is `None`.
+fn lenient_i64_from_value(value: &serde_json::Value) -> Option<i64> {
+    match value {
+        serde_json::Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_f64().and_then(integral_f64_to_i64)),
+        serde_json::Value::String(s) => {
+            let t = s.trim();
+            t.parse::<i64>()
+                .ok()
+                .or_else(|| t.parse::<f64>().ok().and_then(integral_f64_to_i64))
+        }
+        _ => None,
+    }
+}
+
+fn deserialize_lenient_i64_or<'de, D>(deserializer: D, default: i64) -> Result<i64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(match lenient_value(deserializer)? {
+        None | Some(serde_json::Value::Null) => default,
+        Some(value) => lenient_i64_from_value(&value).unwrap_or_else(|| {
+            warn!("unexpected value {value} for an integer market field; decoding as {default}");
+            default
+        }),
+    })
+}
+
+/// `i64` from an integer, an integral float (`1.0`) or an integer string;
+/// `null`, absent or anything else is `0`.
+pub(crate) fn deserialize_lenient_i64<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_lenient_i64_or(deserializer, 0)
+}
+
+/// Like [`deserialize_lenient_i64`] but `null`, absent or anything else is `1`,
+/// the neutral value for a multiplying factor such as `scalingFactor`.
+pub(crate) fn deserialize_lenient_scaling_factor<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_lenient_i64_or(deserializer, default_scaling_factor())
+}
+
+/// Default for an absent `scalingFactor`: `1`.
+pub(crate) const fn default_scaling_factor() -> i64 {
+    1
+}
+
+/// `bool` from a boolean or a `"true"` / `"false"` string (any case);
+/// `null`, absent or anything else is `false`.
+pub(crate) fn deserialize_lenient_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(match lenient_value(deserializer)? {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(b)) => b,
+        Some(serde_json::Value::String(s)) if s.trim().eq_ignore_ascii_case("true") => true,
+        Some(serde_json::Value::String(s)) if s.trim().eq_ignore_ascii_case("false") => false,
+        Some(other) => {
+            warn!("unexpected value {other} for a boolean field; decoding as false");
+            false
+        }
+    })
+}
+
+/// `String` from a string or a number (its JSON text); `null`, absent or
+/// anything else is `""`.
+pub(crate) fn deserialize_lenient_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(match lenient_value(deserializer)? {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => s,
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        Some(other) => {
+            warn!("unexpected value {other} for a text field; decoding as an empty string");
+            String::new()
+        }
+    })
+}
+
+/// [`MarketState`] from its IG name; `null`, absent, an unknown name or
+/// anything else is [`MarketState::Offline`] (the type's `Default`), so a
+/// market whose status cannot be read is never reported as tradeable.
+pub(crate) fn deserialize_lenient_market_state<'de, D>(
+    deserializer: D,
+) -> Result<MarketState, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(match lenient_value(deserializer)? {
+        None | Some(serde_json::Value::Null) => MarketState::default(),
+        Some(value) => serde_json::from_value::<MarketState>(value.clone()).unwrap_or_else(|_| {
+            warn!("unknown marketStatus {value}; decoding as OFFLINE");
+            MarketState::default()
+        }),
+    })
+}
+
+/// [`InstrumentType`] from its IG name; `null`, absent, an unknown name or
+/// anything else is [`InstrumentType::Unknown`].
+pub(crate) fn deserialize_lenient_instrument_type<'de, D>(
+    deserializer: D,
+) -> Result<InstrumentType, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(match lenient_value(deserializer)? {
+        None | Some(serde_json::Value::Null) => InstrumentType::Unknown,
+        Some(value) => {
+            serde_json::from_value::<InstrumentType>(value.clone()).unwrap_or_else(|_| {
+                warn!("unknown instrumentType {value}; decoding as UNKNOWN");
+                InstrumentType::Unknown
+            })
+        }
+    })
+}
+
+/// Default for an absent `instrumentType`: [`InstrumentType::Unknown`].
+pub(crate) const fn default_instrument_type() -> InstrumentType {
+    InstrumentType::Unknown
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,5 +610,107 @@ mod tests {
         assert_eq!(info.asset_name, "Japan 225");
         assert_eq!(info.strike, Some("18500".to_string()));
         assert_eq!(info.option_type, Some("CALL".to_string()));
+    }
+
+    #[derive(Deserialize)]
+    struct Lenient {
+        #[serde(default, deserialize_with = "deserialize_lenient_f64")]
+        f: f64,
+        #[serde(default, deserialize_with = "deserialize_lenient_i64")]
+        i: i64,
+        #[serde(
+            default = "default_scaling_factor",
+            deserialize_with = "deserialize_lenient_scaling_factor"
+        )]
+        sf: i64,
+        #[serde(default, deserialize_with = "deserialize_lenient_bool")]
+        b: bool,
+        #[serde(default, deserialize_with = "deserialize_lenient_string")]
+        s: String,
+        #[serde(default, deserialize_with = "deserialize_lenient_market_state")]
+        ms: MarketState,
+        #[serde(
+            default = "default_instrument_type",
+            deserialize_with = "deserialize_lenient_instrument_type"
+        )]
+        it: InstrumentType,
+    }
+
+    fn lenient(json: &str) -> Lenient {
+        match serde_json::from_str(json) {
+            Ok(v) => v,
+            Err(e) => panic!("lenient decode failed for {json}: {e}"),
+        }
+    }
+
+    #[test]
+    fn test_lenient_helpers_absent_fields_decode_as_defaults() {
+        let v = lenient("{}");
+        assert_eq!(v.f, 0.0);
+        assert_eq!(v.i, 0);
+        assert_eq!(v.sf, 1);
+        assert!(!v.b);
+        assert_eq!(v.s, "");
+        assert_eq!(v.ms, MarketState::Offline);
+        assert_eq!(v.it, InstrumentType::Unknown);
+    }
+
+    #[test]
+    fn test_lenient_helpers_null_fields_decode_as_defaults() {
+        let v = lenient(r#"{"f":null,"i":null,"sf":null,"b":null,"s":null,"ms":null,"it":null}"#);
+        assert_eq!(v.f, 0.0);
+        assert_eq!(v.i, 0);
+        assert_eq!(v.sf, 1);
+        assert!(!v.b);
+        assert_eq!(v.s, "");
+        assert_eq!(v.ms, MarketState::Offline);
+        assert_eq!(v.it, InstrumentType::Unknown);
+    }
+
+    #[test]
+    fn test_lenient_helpers_regular_values_decode_unchanged() {
+        let v = lenient(
+            r#"{"f":1.25,"i":3,"sf":100,"b":true,"s":"12:00:00","ms":"TRADEABLE","it":"OPT_SHARES"}"#,
+        );
+        assert_eq!(v.f, 1.25);
+        assert_eq!(v.i, 3);
+        assert_eq!(v.sf, 100);
+        assert!(v.b);
+        assert_eq!(v.s, "12:00:00");
+        assert_eq!(v.ms, MarketState::Tradeable);
+        assert_eq!(v.it, InstrumentType::OptShares);
+    }
+
+    #[test]
+    fn test_lenient_helpers_integral_floats_and_numeric_strings_are_accepted() {
+        let v = lenient(r#"{"f":"2.5","i":1.0,"sf":"10","b":"FALSE","s":42}"#);
+        assert_eq!(v.f, 2.5);
+        assert_eq!(v.i, 1);
+        assert_eq!(v.sf, 10);
+        assert!(!v.b);
+        assert_eq!(v.s, "42");
+        let v = lenient(r#"{"i":"5.0","b":"true"}"#);
+        assert_eq!(v.i, 5);
+        assert!(v.b);
+    }
+
+    #[test]
+    fn test_lenient_helpers_unexpected_values_decode_as_defaults() {
+        let v = lenient(
+            r#"{"f":"n/a","i":1.5,"sf":1e300,"b":1,"s":{"x":1},"ms":"NEW_STATUS","it":"NEW_TYPE"}"#,
+        );
+        assert_eq!(v.f, 0.0);
+        assert_eq!(v.i, 0);
+        assert_eq!(v.sf, 1);
+        assert!(!v.b);
+        assert_eq!(v.s, "");
+        assert_eq!(v.ms, MarketState::Offline);
+        assert_eq!(v.it, InstrumentType::Unknown);
+        let v = lenient(r#"{"f":[1],"i":"x","ms":7,"it":true}"#);
+        assert_eq!(lenient(r#"{"f":"NaN"}"#).f, 0.0);
+        assert_eq!(v.f, 0.0);
+        assert_eq!(v.i, 0);
+        assert_eq!(v.ms, MarketState::Offline);
+        assert_eq!(v.it, InstrumentType::Unknown);
     }
 }

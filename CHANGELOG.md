@@ -1,5 +1,45 @@
 # Changelog
 
+## [0.21.3] - 2026-12-04
+
+### Fixed
+
+- One position whose `market` block had a null, missing or unexpected field
+  made `get_positions()` fail for the whole account (#125). The same applied to
+  the `marketData` block of `get_working_orders()`.
+
+On an IG UK demo spread bet account, a single open share weekly option position
+(`ON.D.<share>...YL1.CASH.IP`, `OPT_SHARES`) made every positions read fail
+until that position was closed. The raw IG body was not captured, so the exact
+field that broke decoding is not known; the fix covers every formerly strict
+field of the block. Public field types are unchanged; null or absent values
+decode to a documented default:
+
+| Field (`PositionMarket` and `AccountMarketData`) | Null or absent decodes to |
+|---|---|
+| `lotSize`, `percentageChange`, `netChange` | `0.0` |
+| `updateTime`, `updateTimeUTC`, `instrumentName`, `expiry` | `""` |
+| `delayTime` | `0` |
+| `scalingFactor` | `1` |
+| `streamingPricesAvailable` | `false` |
+| `marketStatus` | `MarketState::Offline` |
+| `instrumentType` | `InstrumentType::Unknown` |
+| `exchangeId` (`AccountMarketData` only) | `""` |
+
+- `delayTime` and `scalingFactor` also accept an integral float (`1.0`) or an
+  integer string; a non-integral value decodes to the default above.
+- Numeric fields accept a numeric string; any other unexpected value decodes to
+  the default and logs a warning.
+- An unknown `marketStatus` decodes as `MarketState::Offline` (never as
+  tradeable) and an unknown `instrumentType` as `InstrumentType::Unknown`,
+  both with a warning.
+- `PositionDetails`: `createdDate`, `dealReference` and `currency` decode null
+  or absent as `""`, `controlledRisk` as `false`.
+- `WorkingOrderData`: `createdDate`, `createdDateUTC` and `currencyCode` decode
+  null or absent as `""`, `guaranteedStop` and `dma` as `false`.
+
+Deal id, direction, level and size (and the order equivalents) stay strict.
+
 ## [0.20.0] - 2026-11-25
 
 ### Changed (breaking)
