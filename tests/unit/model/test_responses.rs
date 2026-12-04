@@ -1,6 +1,8 @@
 use chrono::{Duration, Utc};
 use ig_client::model::responses::*;
-use ig_client::presentation::account::{Position, PositionDetails, PositionMarket};
+use ig_client::presentation::account::{
+    Position, PositionDetails, PositionMarket, WorkingOrderData,
+};
 use ig_client::presentation::instrument::InstrumentType;
 use ig_client::presentation::market::*;
 use ig_client::presentation::order::{Direction, Status};
@@ -589,4 +591,225 @@ fn test_position_and_expiry_optional_fields_absent_or_null() {
     let null: ExpiryDetails =
         serde_json::from_value(serde_json::json!({"lastDealingDate": null})).expect("null");
     assert!(null.last_dealing_date.is_none());
+}
+
+// Issue #125: one position whose `market` block has null, absent or odd
+// fields must not make the whole `GET /positions` response undecodable.
+// The raw body of the observed incident was not captured, so the fixture
+// covers every formerly strict field of the block.
+
+/// Asserts the documented null / absent defaults of a position or working
+/// order market block (`PositionMarket` or `AccountMarketData`).
+macro_rules! assert_market_defaults {
+    ($m:expr) => {{
+        let m = $m;
+        assert_eq!(m.lot_size, 0.0);
+        assert_eq!(m.percentage_change, 0.0);
+        assert_eq!(m.net_change, 0.0);
+        assert_eq!(m.update_time, "");
+        assert_eq!(m.update_time_utc, "");
+        assert_eq!(m.delay_time, 0);
+        assert!(!m.streaming_prices_available);
+        assert_eq!(m.market_status, MarketState::Offline);
+        assert_eq!(m.scaling_factor, 1);
+    }};
+}
+
+#[test]
+fn test_positions_response_market_null_absent_and_odd_fields_decodes_whole_response() {
+    let json = include_str!("../../fixtures/positions_market_null_fields.json");
+    let resp: PositionsResponse = serde_json::from_str(json).expect("deserialize failed");
+    assert_eq!(resp.positions.len(), 6);
+
+    // Healthy positions around the odd ones are intact.
+    let first = &resp.positions[0];
+    assert_eq!(first.position.deal_id, "DIAAAAHEALTHY1");
+    assert_eq!(first.market.epic, "DO.D.SHAREA.4.IP");
+    assert_eq!(first.market.instrument_type, InstrumentType::OptShares);
+    assert_eq!(first.market.lot_size, 1.0);
+    assert_eq!(first.market.percentage_change, 1.25);
+    assert_eq!(first.market.net_change, 0.15);
+    assert_eq!(first.market.update_time, "14:30:00");
+    assert_eq!(first.market.market_status, MarketState::Tradeable);
+    assert!(first.market.streaming_prices_available);
+    assert_eq!(first.market.scaling_factor, 1);
+    let last = &resp.positions[5];
+    assert_eq!(last.position.deal_id, "DIAAAAHEALTHY2");
+    assert_eq!(last.position.direction, Direction::Sell);
+    assert_eq!(last.position.size, 3.0);
+    assert_eq!(last.market.instrument_type, InstrumentType::Indices);
+
+    // Every strict field null: documented defaults; position details untouched.
+    let nulls = &resp.positions[1];
+    assert_eq!(nulls.position.deal_id, "DIAAAANULLS01");
+    assert_eq!(nulls.position.size, 2.0);
+    assert_eq!(nulls.position.level, 3.4);
+    assert_eq!(nulls.market.epic, "ON.D.SHAREB.WEEKLY.YL1.CASH.IP");
+    assert_eq!(nulls.market.bid, None);
+    assert_market_defaults!(&nulls.market);
+
+    // Every strict field absent: same defaults.
+    let absent = &resp.positions[2];
+    assert_eq!(absent.position.deal_id, "DIAAAAABSENT1");
+    assert_market_defaults!(&absent.market);
+
+    // Integral floats for integer fields.
+    let floats = &resp.positions[3];
+    assert_eq!(floats.market.delay_time, 1);
+    assert_eq!(floats.market.scaling_factor, 100);
+    assert_eq!(floats.market.market_status, MarketState::Tradeable);
+
+    // Unknown market status: OFFLINE, rest of the block intact.
+    let unknown = &resp.positions[4];
+    assert_eq!(unknown.market.market_status, MarketState::Offline);
+    assert_eq!(unknown.market.lot_size, 1.0);
+    assert_eq!(unknown.market.update_time_utc, "14:30:00");
+}
+
+#[test]
+fn test_positions_response_market_null_fields_round_trip_is_stable() {
+    let json = include_str!("../../fixtures/positions_market_null_fields.json");
+    let resp: PositionsResponse = serde_json::from_str(json).expect("deserialize failed");
+    let first = json_value(&resp);
+    let again: PositionsResponse =
+        serde_json::from_value(first.clone()).expect("round-trip positions");
+    assert_eq!(json_value(&again), first);
+    assert_eq!(
+        again.positions[1].market.market_status,
+        MarketState::Offline
+    );
+    assert_eq!(again.positions[1].market.scaling_factor, 1);
+    assert_eq!(again.positions[3].market.delay_time, 1);
+}
+
+#[test]
+fn test_position_market_unknown_instrument_type_decodes_as_unknown() {
+    let json = r#"{
+        "instrumentName": null,
+        "expiry": null,
+        "epic": "ON.D.SHAREB.WEEKLY.YL1.CASH.IP",
+        "instrumentType": "SOME_NEW_TYPE",
+        "delayTime": "2",
+        "scalingFactor": 1.5,
+        "lotSize": "10",
+        "streamingPricesAvailable": "true"
+    }"#;
+    let pm: PositionMarket = serde_json::from_str(json).expect("deserialize failed");
+    assert_eq!(pm.instrument_name, "");
+    assert_eq!(pm.expiry, "");
+    assert_eq!(pm.instrument_type, InstrumentType::Unknown);
+    assert_eq!(pm.delay_time, 2);
+    // Non-integral value for an integer field: documented default.
+    assert_eq!(pm.scaling_factor, 1);
+    assert_eq!(pm.lot_size, 10.0);
+    assert!(pm.streaming_prices_available);
+    assert_eq!(pm.market_status, MarketState::Offline);
+    assert_eq!(pm.high, None);
+}
+
+#[test]
+fn test_position_details_null_text_and_flag_fields_decode_as_defaults() {
+    let json = r#"{
+        "contractSize": null,
+        "createdDate": null,
+        "createdDateUTC": null,
+        "dealId": "DIAAAANULLS02",
+        "dealReference": null,
+        "direction": "BUY",
+        "limitLevel": null,
+        "level": 1.5,
+        "size": 4.0,
+        "stopLevel": null,
+        "trailingStep": null,
+        "trailingStopDistance": null,
+        "currency": null,
+        "controlledRisk": null,
+        "limitedRiskPremium": null
+    }"#;
+    let pd: PositionDetails = serde_json::from_str(json).expect("deserialize failed");
+    assert_eq!(pd.deal_id, "DIAAAANULLS02");
+    assert_eq!(pd.created_date, "");
+    assert_eq!(pd.deal_reference, "");
+    assert_eq!(pd.currency, "");
+    assert!(!pd.controlled_risk);
+    assert_eq!(pd.size, 4.0);
+
+    // Identity and economics stay strict: a missing size still fails.
+    let missing_size = json.replace("\"size\": 4.0,", "");
+    assert!(serde_json::from_str::<PositionDetails>(&missing_size).is_err());
+}
+
+#[test]
+fn test_working_orders_response_market_null_absent_and_odd_fields_decodes_whole_response() {
+    let json = include_str!("../../fixtures/working_orders_market_null_fields.json");
+    let resp: WorkingOrdersResponse = serde_json::from_str(json).expect("deserialize failed");
+    assert_eq!(resp.working_orders.len(), 5);
+
+    let ok = &resp.working_orders[0];
+    assert_eq!(ok.working_order_data.deal_id, "DIBBBBHEALTHY1");
+    assert_eq!(ok.market_data.exchange_id, "UK_SHARES");
+    assert_eq!(ok.market_data.market_status, MarketState::Tradeable);
+    assert_eq!(ok.market_data.lot_size, 1.0);
+
+    for idx in [1, 2] {
+        let wo = &resp.working_orders[idx];
+        assert_eq!(wo.working_order_data.order_size, 1.0);
+        assert_eq!(wo.working_order_data.order_level, 2.5);
+        let m = &wo.market_data;
+        assert_eq!(m.exchange_id, "");
+        assert_market_defaults!(m);
+    }
+    assert_eq!(
+        resp.working_orders[1].working_order_data.deal_id,
+        "DIBBBBNULLS01"
+    );
+    assert_eq!(
+        resp.working_orders[2].working_order_data.deal_id,
+        "DIBBBBABSENT1"
+    );
+
+    let floats = &resp.working_orders[3].market_data;
+    assert_eq!(floats.delay_time, 1);
+    assert_eq!(floats.scaling_factor, 100);
+
+    let unknown = &resp.working_orders[4].market_data;
+    assert_eq!(unknown.market_status, MarketState::Offline);
+    assert_eq!(unknown.bid, Some(2.4));
+
+    // Round trip keeps the decoded values.
+    let first = json_value(&resp);
+    let again: WorkingOrdersResponse =
+        serde_json::from_value(first.clone()).expect("round-trip working orders");
+    assert_eq!(json_value(&again), first);
+}
+
+#[test]
+fn test_working_order_data_null_text_and_flag_fields_decode_as_defaults() {
+    let json = r#"{
+        "dealId": "DIBBBBNULLS02",
+        "direction": "SELL",
+        "epic": "ON.D.SHAREB.WEEKLY.YL1.CASH.IP",
+        "orderSize": 1.0,
+        "orderLevel": 2.5,
+        "timeInForce": "GOOD_TILL_CANCELLED",
+        "goodTillDate": null,
+        "goodTillDateISO": null,
+        "createdDate": null,
+        "createdDateUTC": null,
+        "guaranteedStop": null,
+        "orderType": "LIMIT",
+        "stopDistance": null,
+        "limitDistance": null,
+        "currencyCode": null,
+        "dma": null,
+        "limitedRiskPremium": null
+    }"#;
+    let wo: WorkingOrderData = serde_json::from_str(json).expect("deserialize failed");
+    assert_eq!(wo.deal_id, "DIBBBBNULLS02");
+    assert_eq!(wo.created_date, "");
+    assert_eq!(wo.created_date_utc, "");
+    assert!(!wo.guaranteed_stop);
+    assert_eq!(wo.currency_code, "");
+    assert!(!wo.dma);
+    assert_eq!(wo.deal_reference, None);
 }

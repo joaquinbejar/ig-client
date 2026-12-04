@@ -401,8 +401,12 @@ pub struct PositionDetails {
     /// Size of one contract; `None` when IG omits it or sends null
     #[serde(rename = "contractSize", default)]
     pub contract_size: Option<f64>,
-    /// Date and time when the position was created
-    #[serde(rename = "createdDate")]
+    /// Date and time when the position was created; `""` when IG sends null or omits it
+    #[serde(
+        rename = "createdDate",
+        default,
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_string"
+    )]
     pub created_date: String,
     /// UTC date and time when the position was created; `None` when IG omits it or sends null
     #[serde(rename = "createdDateUTC", default)]
@@ -410,8 +414,12 @@ pub struct PositionDetails {
     /// Unique identifier for the deal
     #[serde(rename = "dealId")]
     pub deal_id: String,
-    /// Client-generated reference for the deal
-    #[serde(rename = "dealReference")]
+    /// Client-generated reference for the deal; `""` when IG sends null or omits it
+    #[serde(
+        rename = "dealReference",
+        default,
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_string"
+    )]
     pub deal_reference: String,
     /// Direction of the position (buy or sell)
     pub direction: Direction,
@@ -431,10 +439,18 @@ pub struct PositionDetails {
     /// Distance for trailing stop
     #[serde(rename = "trailingStopDistance")]
     pub trailing_stop_distance: Option<f64>,
-    /// Currency of the position
+    /// Currency of the position; `""` when IG sends null or omits it
+    #[serde(
+        default,
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_string"
+    )]
     pub currency: String,
-    /// Whether the position has controlled risk
-    #[serde(rename = "controlledRisk")]
+    /// Whether the position has controlled risk; `false` when IG sends null or omits it
+    #[serde(
+        rename = "controlledRisk",
+        default,
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_bool"
+    )]
     pub controlled_risk: bool,
     /// Premium paid for limited risk
     #[serde(rename = "limitedRiskPremium")]
@@ -494,50 +510,104 @@ impl Add for PositionDetails {
 /// Market information for a position
 #[derive(DebugPretty, DisplaySimple, Clone, Deserialize, Serialize)]
 pub struct PositionMarket {
-    /// Human-readable name of the instrument
-    #[serde(rename = "instrumentName")]
+    /// Human-readable name of the instrument; `""` when IG sends null or omits it
+    #[serde(
+        rename = "instrumentName",
+        default,
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_string"
+    )]
     pub instrument_name: String,
-    /// Expiry date of the instrument
+    /// Expiry date of the instrument; `""` when IG sends null or omits it
+    #[serde(
+        default,
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_string"
+    )]
     pub expiry: String,
     /// Unique identifier for the market
     pub epic: String,
-    /// Type of the instrument
-    #[serde(rename = "instrumentType")]
+    /// Type of the instrument; [`InstrumentType::Unknown`] when IG sends null,
+    /// omits it or sends a type this crate does not know
+    #[serde(
+        rename = "instrumentType",
+        default = "crate::utils::parsing::default_instrument_type",
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_instrument_type"
+    )]
     pub instrument_type: InstrumentType,
-    /// Size of one lot
-    #[serde(rename = "lotSize")]
+    /// Size of one lot; `0.0` when IG sends null or omits it
+    #[serde(
+        rename = "lotSize",
+        default,
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_f64"
+    )]
     pub lot_size: f64,
     /// Highest price of the current trading session
     pub high: Option<f64>,
     /// Lowest price of the current trading session
     pub low: Option<f64>,
-    /// Percentage change in price since previous close
-    #[serde(rename = "percentageChange")]
+    /// Percentage change in price since previous close; `0.0` when IG sends null or omits it
+    #[serde(
+        rename = "percentageChange",
+        default,
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_f64"
+    )]
     pub percentage_change: f64,
-    /// Net change in price since previous close
-    #[serde(rename = "netChange")]
+    /// Net change in price since previous close; `0.0` when IG sends null or omits it
+    #[serde(
+        rename = "netChange",
+        default,
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_f64"
+    )]
     pub net_change: f64,
     /// Current bid price
     pub bid: Option<f64>,
     /// Current offer/ask price
     pub offer: Option<f64>,
-    /// Time of the last price update
-    #[serde(rename = "updateTime")]
+    /// Time of the last price update; `""` when IG sends null or omits it
+    #[serde(
+        rename = "updateTime",
+        default,
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_string"
+    )]
     pub update_time: String,
-    /// UTC time of the last price update
-    #[serde(rename = "updateTimeUTC")]
+    /// UTC time of the last price update; `""` when IG sends null or omits it
+    #[serde(
+        rename = "updateTimeUTC",
+        default,
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_string"
+    )]
     pub update_time_utc: String,
-    /// Delay time in minutes for market data
-    #[serde(rename = "delayTime")]
+    /// Delay time in minutes for market data; `0` when IG sends null or omits it
+    /// (an integral float such as `1.0` is accepted)
+    #[serde(
+        rename = "delayTime",
+        default,
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_i64"
+    )]
     pub delay_time: i64,
-    /// Whether streaming prices are available for this market
-    #[serde(rename = "streamingPricesAvailable")]
+    /// Whether streaming prices are available for this market; `false` when IG
+    /// sends null or omits it
+    #[serde(
+        rename = "streamingPricesAvailable",
+        default,
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_bool"
+    )]
     pub streaming_prices_available: bool,
-    /// Current status of the market (e.g., `TRADEABLE`, `CLOSED`)
-    #[serde(rename = "marketStatus")]
+    /// Current status of the market (e.g., `TRADEABLE`, `CLOSED`);
+    /// [`MarketState::Offline`] when IG sends null, omits it or sends a status
+    /// this crate does not know
+    #[serde(
+        rename = "marketStatus",
+        default,
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_market_state"
+    )]
     pub market_status: MarketState,
-    /// Factor for scaling prices
-    #[serde(rename = "scalingFactor")]
+    /// Factor for scaling prices; `1` when IG sends null or omits it
+    /// (an integral float such as `1.0` is accepted)
+    #[serde(
+        rename = "scalingFactor",
+        default = "crate::utils::parsing::default_scaling_factor",
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_scaling_factor"
+    )]
     pub scaling_factor: i64,
 }
 
@@ -614,14 +684,26 @@ pub struct WorkingOrderData {
     /// ISO formatted expiry date for GTD orders
     #[serde(rename = "goodTillDateISO")]
     pub good_till_date_iso: Option<String>,
-    /// Date and time when the order was created
-    #[serde(rename = "createdDate")]
+    /// Date and time when the order was created; `""` when IG sends null or omits it
+    #[serde(
+        rename = "createdDate",
+        default,
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_string"
+    )]
     pub created_date: String,
-    /// UTC date and time when the order was created
-    #[serde(rename = "createdDateUTC")]
+    /// UTC date and time when the order was created; `""` when IG sends null or omits it
+    #[serde(
+        rename = "createdDateUTC",
+        default,
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_string"
+    )]
     pub created_date_utc: String,
-    /// Whether the order has a guaranteed stop
-    #[serde(rename = "guaranteedStop")]
+    /// Whether the order has a guaranteed stop; `false` when IG sends null or omits it
+    #[serde(
+        rename = "guaranteedStop",
+        default,
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_bool"
+    )]
     pub guaranteed_stop: bool,
     /// Type of the order
     #[serde(rename = "orderType")]
@@ -632,10 +714,18 @@ pub struct WorkingOrderData {
     /// Distance for take profit
     #[serde(rename = "limitDistance")]
     pub limit_distance: Option<f64>,
-    /// Currency code for the order
-    #[serde(rename = "currencyCode")]
+    /// Currency code for the order; `""` when IG sends null or omits it
+    #[serde(
+        rename = "currencyCode",
+        default,
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_string"
+    )]
     pub currency_code: String,
-    /// Whether direct market access is enabled
+    /// Whether direct market access is enabled; `false` when IG sends null or omits it
+    #[serde(
+        default,
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_bool"
+    )]
     pub dma: bool,
     /// Premium for limited risk
     #[serde(rename = "limitedRiskPremium")]
@@ -654,53 +744,110 @@ pub struct WorkingOrderData {
 /// Market data for a working order
 #[derive(DebugPretty, Clone, DisplaySimple, Deserialize, Serialize)]
 pub struct AccountMarketData {
-    /// Human-readable name of the instrument
-    #[serde(rename = "instrumentName")]
+    /// Human-readable name of the instrument; `""` when IG sends null or omits it
+    #[serde(
+        rename = "instrumentName",
+        default,
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_string"
+    )]
     pub instrument_name: String,
-    /// Exchange identifier
-    #[serde(rename = "exchangeId")]
+    /// Exchange identifier; `""` when IG sends null or omits it
+    #[serde(
+        rename = "exchangeId",
+        default,
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_string"
+    )]
     pub exchange_id: String,
-    /// Expiry date of the instrument
+    /// Expiry date of the instrument; `""` when IG sends null or omits it
+    #[serde(
+        default,
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_string"
+    )]
     pub expiry: String,
-    /// Current status of the market
-    #[serde(rename = "marketStatus")]
+    /// Current status of the market; [`MarketState::Offline`] when IG sends null,
+    /// omits it or sends a status this crate does not know
+    #[serde(
+        rename = "marketStatus",
+        default,
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_market_state"
+    )]
     pub market_status: MarketState,
     /// Unique identifier for the market
     pub epic: String,
-    /// Type of the instrument
-    #[serde(rename = "instrumentType")]
+    /// Type of the instrument; [`InstrumentType::Unknown`] when IG sends null,
+    /// omits it or sends a type this crate does not know
+    #[serde(
+        rename = "instrumentType",
+        default = "crate::utils::parsing::default_instrument_type",
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_instrument_type"
+    )]
     pub instrument_type: InstrumentType,
-    /// Size of one lot
-    #[serde(rename = "lotSize")]
+    /// Size of one lot; `0.0` when IG sends null or omits it
+    #[serde(
+        rename = "lotSize",
+        default,
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_f64"
+    )]
     pub lot_size: f64,
     /// Highest price of the current trading session
     pub high: Option<f64>,
     /// Lowest price of the current trading session
     pub low: Option<f64>,
-    /// Percentage change in price since previous close
-    #[serde(rename = "percentageChange")]
+    /// Percentage change in price since previous close; `0.0` when IG sends null or omits it
+    #[serde(
+        rename = "percentageChange",
+        default,
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_f64"
+    )]
     pub percentage_change: f64,
-    /// Net change in price since previous close
-    #[serde(rename = "netChange")]
+    /// Net change in price since previous close; `0.0` when IG sends null or omits it
+    #[serde(
+        rename = "netChange",
+        default,
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_f64"
+    )]
     pub net_change: f64,
     /// Current bid price
     pub bid: Option<f64>,
     /// Current offer/ask price
     pub offer: Option<f64>,
-    /// Time of the last price update
-    #[serde(rename = "updateTime")]
+    /// Time of the last price update; `""` when IG sends null or omits it
+    #[serde(
+        rename = "updateTime",
+        default,
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_string"
+    )]
     pub update_time: String,
-    /// UTC time of the last price update
-    #[serde(rename = "updateTimeUTC")]
+    /// UTC time of the last price update; `""` when IG sends null or omits it
+    #[serde(
+        rename = "updateTimeUTC",
+        default,
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_string"
+    )]
     pub update_time_utc: String,
-    /// Delay time in minutes for market data
-    #[serde(rename = "delayTime")]
+    /// Delay time in minutes for market data; `0` when IG sends null or omits it
+    /// (an integral float such as `1.0` is accepted)
+    #[serde(
+        rename = "delayTime",
+        default,
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_i64"
+    )]
     pub delay_time: i64,
-    /// Whether streaming prices are available for this market
-    #[serde(rename = "streamingPricesAvailable")]
+    /// Whether streaming prices are available for this market; `false` when IG
+    /// sends null or omits it
+    #[serde(
+        rename = "streamingPricesAvailable",
+        default,
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_bool"
+    )]
     pub streaming_prices_available: bool,
-    /// Factor for scaling prices
-    #[serde(rename = "scalingFactor")]
+    /// Factor for scaling prices; `1` when IG sends null or omits it
+    /// (an integral float such as `1.0` is accepted)
+    #[serde(
+        rename = "scalingFactor",
+        default = "crate::utils::parsing::default_scaling_factor",
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_scaling_factor"
+    )]
     pub scaling_factor: i64,
 }
 
