@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.23.0] - Unreleased
+
+### Added
+
+- `AppError::HistoryPagination` for 1-based paginated history endpoints
+  (`history/transactions` and `indicativecostsandcharges/history`) when page
+  metadata is invalid, inconsistent (shrinking or zeroed mid-traversal), or
+  reaches the safety page limit (#138).
+
+### Changed
+
+- `build_market_hierarchy` now propagates navigation errors (including `404`
+  mapped to `AppError::NotFound`, rate limits, and generic API failures)
+  instead of silently returning partial trees (#131).
+- All interpolated REST path segments and query parameters in `Client` are now
+  RFC-3986 percent-encoded, and `.` / `..` path segments are rejected with
+  `AppError::InvalidInput` before dispatch (#139).
+
 ## [0.21.3] - 2026-12-04
 
 ### Fixed

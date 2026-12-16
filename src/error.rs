@@ -135,6 +135,16 @@ pub enum AppError {
         /// Invalid pagination state or safety bound that stopped the traversal.
         reason: String,
     },
+    /// History pagination could not establish a complete enumeration.
+    #[error("incomplete history at {endpoint}, page {page_number}: {reason}")]
+    HistoryPagination {
+        /// Relative history endpoint whose traversal could not complete.
+        endpoint: String,
+        /// One-based page being processed or prevented by the safety bound.
+        page_number: u32,
+        /// Invalid pagination state or safety bound that stopped the traversal.
+        reason: String,
+    },
     /// Network error from reqwest
     #[error("network error: {0}")]
     Network(#[from] reqwest::Error),
