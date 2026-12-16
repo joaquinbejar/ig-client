@@ -27,6 +27,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
+use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, error, warn};
 
 /// Simplified client for IG Markets API with automatic authentication
@@ -78,6 +79,10 @@ pub struct HttpClient {
     /// key still usable and park both, shutting the pool for an hour. Held only
     /// for that check and the store, never across an await.
     park_lock: StdMutex<()>,
+    /// Serializes client-level account switches (`switch_account`) so concurrent
+    /// v2 or v3 switches cannot interleave their `Auth` session update with the
+    /// client's `selected` account / per-slot effective account updates.
+    switch_lock: AsyncMutex<()>,
 }
 
 /// The account in force and the account-wide budget metered against it.
@@ -311,6 +316,7 @@ impl HttpClient {
             primary: AtomicUsize::new(primary),
             cursor: AtomicUsize::new(0),
             park_lock: StdMutex::new(()),
+            switch_lock: AsyncMutex::new(()),
         })
     }
 
@@ -343,6 +349,7 @@ impl HttpClient {
             primary: AtomicUsize::new(0),
             cursor: AtomicUsize::new(0),
             park_lock: StdMutex::new(()),
+            switch_lock: AsyncMutex::new(()),
         })
     }
 
@@ -1003,9 +1010,11 @@ impl HttpClient {
                 RetryConfig::default()
             };
 
+            let (session, session_generation) = slot.auth.get_session_with_generation().await?;
             let result = self
                 .request_on_slot(
                     slot,
+                    &session,
                     &method,
                     url.as_str(),
                     body,
@@ -1045,6 +1054,9 @@ impl HttpClient {
                 // local clock still considered it valid (v2 lasts six hours), so
                 // nothing refreshed it, and every request returned 401 without
                 // ever attempting to authenticate again.
+                //
+                // Passing `session_generation` collapses concurrent 401s on the
+                // same invalidated session into a single re-authentication.
                 Err(AppError::OAuthTokenExpired | AppError::Unauthorized)
                     if policy == RequestPolicy::Standard && !replayed =>
                 {
@@ -1052,7 +1064,9 @@ impl HttpClient {
                         key = %redact_key(&slot.api_key),
                         "session rejected by IG, re-authenticating this key and replaying once"
                     );
-                    slot.auth.force_refresh().await?;
+                    slot.auth
+                        .force_refresh_if_unchanged(session_generation)
+                        .await?;
                     replayed = true;
                     // Pin the replay to this slot: it is the one whose session
                     // was just re-established.
@@ -1077,6 +1091,7 @@ impl HttpClient {
     async fn request_on_slot<B: Serialize>(
         &self,
         slot: &KeySlot,
+        session: &Session,
         method: &Method,
         url: &str,
         body: &Option<B>,
@@ -1085,8 +1100,6 @@ impl HttpClient {
         retry: RetryConfig,
         policy: RequestPolicy,
     ) -> Result<Response, AppError> {
-        let session = slot.auth.get_session().await?;
-
         // Account and its budget are read together, so a request never pairs one
         // account's header with another account's bucket.
         let (selected_account, account_limiter) = self.selected_account();
@@ -1224,17 +1237,24 @@ impl HttpClient {
         // classify a v3 pool as v2 and refuse a switch that costs nothing.
         let is_oauth = self.config.api_version.unwrap_or(2) == 3;
 
+        if !is_oauth && self.pool.len() > 1 {
+            return Err(AppError::InvalidInput(
+                "switch_account cannot be applied coherently to a multi-key v2 \
+                 pool: each key holds the account in its own session, so this \
+                 would cost one request per key; use api_version 3, which \
+                 selects the account per request, or build one client per \
+                 account"
+                    .to_string(),
+            ));
+        }
+
+        // Serialize the entire client-level switch (including the v2 `PUT
+        // /session`, the selected-account/limiter swap, and per-slot effective
+        // account updates) so concurrent switches cannot publish a cached
+        // session for one account alongside an effective account for another.
+        let _switch_guard = self.switch_lock.lock().await;
+
         if !is_oauth {
-            if self.pool.len() > 1 {
-                return Err(AppError::InvalidInput(
-                    "switch_account cannot be applied coherently to a multi-key v2 \
-                     pool: each key holds the account in its own session, so this \
-                     would cost one request per key; use api_version 3, which \
-                     selects the account per request, or build one client per \
-                     account"
-                        .to_string(),
-                ));
-            }
             // v2 carries the account in the session, so IG has to be told.
             self.primary_auth()
                 .switch_account(account_id, default_account)
@@ -1276,7 +1296,9 @@ impl HttpClient {
     ///
     /// Every warmed slot's local session is cleared even if one or more
     /// server-side revocations fail. If any revocation fails, the first error
-    /// is returned after all warmed slots have been processed.
+    /// is returned after all warmed slots have been processed. Logout does not
+    /// permanently close the client: any concurrent or subsequent request whose
+    /// slot was cleared will transparently log in again.
     ///
     /// # Errors
     /// Returns the first [`AppError`] encountered while revoking warmed slots;

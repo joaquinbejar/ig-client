@@ -20,6 +20,7 @@ use crate::error::{AppError, AuthError};
 pub(crate) use crate::model::auth::{SecurityHeaders, SessionResponse};
 use crate::model::retry::RetryConfig;
 use reqwest::{Client, Method};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, error, info, warn};
@@ -137,6 +138,10 @@ pub struct Auth {
     /// Serializes login, refresh, account switch, and logout per API key so
     /// concurrent callers never publish or observe a half-selected session.
     auth_lock: Arc<Mutex<()>>,
+    /// Monotonically incremented whenever `self.session` is replaced or cleared.
+    /// Used by `force_refresh_if_unchanged` to collapse concurrent 401 refreshes
+    /// for the same invalidated session into a single re-authentication.
+    session_generation: AtomicU64,
     /// Effective trading account for this `Auth`. Initialized from
     /// `config.credentials.account_id` and updated on account switches so
     /// subsequent re-authentications preserve the selected account.
@@ -217,6 +222,7 @@ impl Auth {
             client,
             session: Arc::new(RwLock::new(None)),
             auth_lock: Arc::new(Mutex::new(())),
+            session_generation: AtomicU64::new(0),
             selected_account: Arc::new(StdMutex::new(initial_account)),
             rate_limiter,
             account_limiter: None,
@@ -415,12 +421,24 @@ impl Auth {
     /// # Errors
     /// Returns [`AppError`] when login or token refresh fails.
     pub async fn get_session(&self) -> Result<Session, AppError> {
+        self.get_session_with_generation()
+            .await
+            .map(|(sess, _)| sess)
+    }
+
+    /// Gets the current session alongside the generation counter observed when
+    /// it was read. Callers can pass that generation to
+    /// [`force_refresh_if_unchanged`](Self::force_refresh_if_unchanged) after a
+    /// `401` so concurrent failures on the same invalidated token collapse into
+    /// a single login.
+    pub(crate) async fn get_session_with_generation(&self) -> Result<(Session, u64), AppError> {
         {
             let session = self.session.read().await;
             if let Some(sess) = session.as_ref() {
                 let margin = proactive_refresh_margin_secs(sess);
                 if !sess.needs_token_refresh(Some(margin)) {
-                    return Ok(sess.clone());
+                    let generation = self.session_generation.load(Ordering::Acquire);
+                    return Ok((sess.clone(), generation));
                 }
             }
         }
@@ -434,7 +452,8 @@ impl Auth {
             if let Some(sess) = session.as_ref() {
                 let margin = proactive_refresh_margin_secs(sess);
                 if !sess.needs_token_refresh(Some(margin)) {
-                    return Ok(sess.clone());
+                    let generation = self.session_generation.load(Ordering::Acquire);
+                    return Ok((sess.clone(), generation));
                 }
                 debug!(margin_secs = margin, "session within refresh margin");
                 drop(session);
@@ -458,11 +477,11 @@ impl Auth {
     /// * `Err(AppError)` - If login fails
     pub async fn login(&self) -> Result<Session, AppError> {
         let _guard = self.auth_lock.lock().await;
-        self.login_locked().await
+        self.login_locked().await.map(|(sess, _)| sess)
     }
 
     /// Inner login implementation. Caller MUST hold `self.auth_lock`.
-    async fn login_locked(&self) -> Result<Session, AppError> {
+    async fn login_locked(&self) -> Result<(Session, u64), AppError> {
         let api_version = self.config.api_version.unwrap_or(2);
 
         debug!("Logging in with API v{}", api_version);
@@ -495,6 +514,7 @@ impl Auth {
                         {
                             let mut sess = self.session.write().await;
                             *sess = None;
+                            self.session_generation.fetch_add(1, Ordering::AcqRel);
                         }
                         warn!(
                             "account selection failed after login; cleared the \
@@ -506,12 +526,13 @@ impl Auth {
             }
         }
 
-        {
+        let generation = {
             let mut sess = self.session.write().await;
             *sess = Some(session.clone());
-        }
+            self.session_generation.fetch_add(1, Ordering::AcqRel) + 1
+        };
 
-        Ok(session)
+        Ok((session, generation))
     }
 
     /// Performs login using API v2 (CST/X-SECURITY-TOKEN) with automatic retry on rate limit
@@ -688,13 +709,13 @@ impl Auth {
                     margin_secs = margin,
                     "session within refresh margin, logging in"
                 );
-                self.login_locked().await
+                self.login_locked().await.map(|(sess, _)| sess)
             } else {
                 Ok(sess)
             }
         } else {
             warn!("No session to refresh, performing login");
-            self.login_locked().await
+            self.login_locked().await.map(|(sess, _)| sess)
         }
     }
 
@@ -725,7 +746,40 @@ impl Auth {
     pub async fn force_refresh(&self) -> Result<Session, AppError> {
         debug!("forcing re-authentication, ignoring local expiry");
         let _guard = self.auth_lock.lock().await;
-        self.login_locked().await
+        self.login_locked().await.map(|(sess, _)| sess)
+    }
+
+    /// Single-flight reactive refresh for callers whose request failed with
+    /// `401` under `failed_generation`.
+    ///
+    /// After acquiring `self.auth_lock`, if another task already replaced the
+    /// session (advancing `session_generation` past `failed_generation`) with a
+    /// fresh session, that session is returned immediately without issuing
+    /// another `POST /session` (and v2 account switch).
+    pub(crate) async fn force_refresh_if_unchanged(
+        &self,
+        failed_generation: u64,
+    ) -> Result<Session, AppError> {
+        let _guard = self.auth_lock.lock().await;
+        {
+            let session = self.session.read().await;
+            let current_generation = self.session_generation.load(Ordering::Acquire);
+            if current_generation != failed_generation
+                && let Some(sess) = session.as_ref()
+            {
+                let margin = proactive_refresh_margin_secs(sess);
+                if !sess.needs_token_refresh(Some(margin)) {
+                    debug!(
+                        failed_generation,
+                        current_generation,
+                        "reusing session already refreshed by concurrent caller"
+                    );
+                    return Ok(sess.clone());
+                }
+            }
+        }
+        debug!("forcing re-authentication, ignoring local expiry");
+        self.login_locked().await.map(|(sess, _)| sess)
     }
 
     /// Switches to a different trading account
@@ -756,7 +810,7 @@ impl Auth {
         };
         let current_session = match current_session {
             Some(sess) => sess,
-            None => self.login_locked().await?,
+            None => self.login_locked().await?.0,
         };
 
         if matches!(current_session.api_version, 3) {
@@ -778,10 +832,11 @@ impl Auth {
             .perform_switch_account(&current_session, account_id, default_account)
             .await?;
 
-        self.set_effective_account_id(account_id);
         {
             let mut session = self.session.write().await;
+            self.set_effective_account_id(account_id);
             *session = Some(new_session.clone());
+            self.session_generation.fetch_add(1, Ordering::AcqRel);
         }
 
         info!(
@@ -844,28 +899,32 @@ impl Auth {
         )
         .await?;
 
-        // IG re-issues the X-SECURITY-TOKEN (and sometimes CST) in the switch
-        // response. Read them from the headers and merge them in; a missing
-        // header keeps the existing token rather than nulling it.
+        // IG re-issues X-SECURITY-TOKEN (and sometimes CST) in the switch
+        // response. Require a nonempty replacement X-SECURITY-TOKEN so an
+        // incomplete response can never leave the previous account's token
+        // labelled with the new account ID.
         let new_cst = response
             .headers()
             .get("CST")
             .and_then(|v| v.to_str().ok())
+            .filter(|v| !v.trim().is_empty())
             .map(String::from);
         let new_x_security_token = response
             .headers()
             .get("X-SECURITY-TOKEN")
             .and_then(|v| v.to_str().ok())
+            .filter(|v| !v.trim().is_empty())
             .map(String::from);
 
-        if new_x_security_token.is_none() {
-            warn!("switch response carried no X-SECURITY-TOKEN; keeping the previous token");
-        }
+        let Some(new_x_security_token) = new_x_security_token else {
+            error!("missing or empty x-security-token header in account switch response");
+            return Err(AuthError::MissingSessionToken("x-security-token".to_string()).into());
+        };
 
         let mut new_session = apply_switch_headers(
             current_session.clone(),
             new_cst.as_deref(),
-            new_x_security_token.as_deref(),
+            Some(new_x_security_token.as_str()),
         );
         new_session.account_id = account_id.to_string();
         Ok(new_session)
@@ -912,6 +971,7 @@ impl Auth {
         {
             let mut session = self.session.write().await;
             *session = None;
+            self.session_generation.fetch_add(1, Ordering::AcqRel);
         }
 
         match server_result {

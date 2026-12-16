@@ -68,8 +68,11 @@ or exactly-once guarantee.
 - An attempt limit is not a deadline. The inherited `RestApiConfig::timeout`
   setting is not applied by the HTTP/Auth builders in this change. Consumers
   needing a deadline must enforce one and still reconcile ambiguous sends.
-- Initial login and refresh are not made single-flight. Concurrent callers may
-  initiate separate authentication calls before sending their business requests.
+- Initial login, proactive refresh, and 401-triggered forced refresh are
+  single-flight per API key: concurrent callers serialize on the slot's auth
+  lock and recheck the cached session (or session generation on reactive 401
+  refreshes) so only one re-authentication runs for a given invalidated token.
+  Each key in a multi-key pool still authenticates independently.
 - Standard business-read redirects and their inherited cross-origin IG-header
   forwarding behavior are unchanged. The Auth correction does not certify those
   separate paths as safe for arbitrary redirect destinations.
