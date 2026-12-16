@@ -820,15 +820,23 @@ async fn test_public_catalog_expands_uk_two_level_options_summaries() -> TestRes
     let markets = client.get_all_markets().await?;
     let epics: Vec<&str> = markets.iter().map(|m| m.epic.as_str()).collect();
     assert_eq!(epics, vec!["DO.D.DSTXE.75.IP", "OP.D.STXE4.3500P.IP"]);
-    // Child contracts inherit underlying metadata from the level-1 summary.
+    // Child contracts inherit underlying metadata and preserve strike/side.
     assert_eq!(markets[0].underlying_name.as_deref(), Some("EU Stocks 50"));
     assert_eq!(markets[0].market_type.as_deref(), Some("index"));
+    assert_eq!(markets[0].strike_level, Some(5880.0));
+    assert_eq!(markets[0].option_type.as_deref(), Some("CALL"));
+    assert!(markets[0].is_call());
+    assert!(!markets[0].is_put());
     assert_eq!(markets[1].underlying_name.as_deref(), Some("EU Stocks 50"));
+    assert_eq!(markets[1].strike_level, Some(3500.0));
+    assert_eq!(markets[1].option_type.as_deref(), Some("PUT"));
+    assert!(markets[1].is_put());
+    assert!(!markets[1].is_call());
     Ok(())
 }
 
 #[tokio::test]
-async fn test_public_catalog_uk_drilldown_ignored_page_number_stops_gracefully() -> TestResult {
+async fn test_public_catalog_uk_drilldown_ignored_page_number_is_an_error() -> TestResult {
     let server = MockServer::start().await;
     let client = fixture_client(&server).await?;
     mount_categories(&server, &["OPTIONS"], 1).await;
@@ -854,7 +862,8 @@ async fn test_public_catalog_uk_drilldown_ignored_page_number_stops_gracefully()
         .await;
 
     // Simulate IG UK reporting totalPages=2 on drill-down while ignoring
-    // pageNumber=1 and returning pageNumber=0 again.
+    // pageNumber=1 and returning pageNumber=0 again. Completeness requires an
+    // error rather than returning a silently truncated chain.
     for requested_page in ["0", "1"] {
         Mock::given(method("GET"))
             .and(path("/categories/OPTIONS/instruments"))
@@ -877,9 +886,125 @@ async fn test_public_catalog_uk_drilldown_ignored_page_number_stops_gracefully()
             .await;
     }
 
+    assert!(matches!(
+        client.get_all_markets().await,
+        Err(AppError::CatalogPagination {
+            ref category_id,
+            page_number: 1,
+            ..
+        }) if category_id == "OPTIONS"
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_public_catalog_empty_page_with_positive_total_pages_is_an_error() -> TestResult {
+    let server = MockServer::start().await;
+    let client = fixture_client(&server).await?;
+    mount_categories(&server, &["INDICES"], 1).await;
+    Mock::given(method("GET"))
+        .and(path("/categories/INDICES/instruments"))
+        .and(header("Version", "1"))
+        .and(query_param("pageNumber", "0"))
+        .and(query_param("pageSize", "500"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "instruments": [],
+            "metadata": {"pageNumber": 0, "pageSize": 500, "totalPages": 2, "totalResults": 10}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    assert!(matches!(
+        client.get_all_markets().await,
+        Err(AppError::CatalogPagination {
+            ref category_id,
+            page_number: 0,
+            ..
+        }) if category_id == "INDICES"
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_public_catalog_uk_summary_pages_sharing_epic_across_maturities_succeed() -> TestResult
+{
+    let server = MockServer::start().await;
+    let client = fixture_client(&server).await?;
+    mount_categories(&server, &["OPTIONS"], 1).await;
+    // Page 0 and page 1 share the same underlying EPIC with different maturities.
+    Mock::given(method("GET"))
+        .and(path("/categories/OPTIONS/instruments"))
+        .and(header("Version", "1"))
+        .and(query_param("pageNumber", "0"))
+        .and(query_param("pageSize", "500"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "instruments": [{
+                "epic": "IX.D.STXE.CASH.IP",
+                "instrumentName": "EU Stocks 50",
+                "expiry": "Daily",
+                "referenceEpic": "IX.D.STXE.CASH.IP",
+                "underlyingName": "EU Stocks 50",
+                "maturityType": "DAILY",
+                "expiryTimestamp": 1797525300000_i64
+            }],
+            "metadata": {"pageNumber": 0, "pageSize": 1, "totalPages": 2, "totalResults": 2}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/categories/OPTIONS/instruments"))
+        .and(header("Version", "1"))
+        .and(query_param("pageNumber", "1"))
+        .and(query_param("pageSize", "500"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "instruments": [{
+                "epic": "IX.D.STXE.CASH.IP",
+                "instrumentName": "EU Stocks 50",
+                "expiry": "Dec 26",
+                "referenceEpic": "IX.D.STXE.CASH.IP",
+                "underlyingName": "EU Stocks 50",
+                "maturityType": "MONTHLY",
+                "expiryTimestamp": 1797591600000_i64
+            }],
+            "metadata": {"pageNumber": 1, "pageSize": 1, "totalPages": 2, "totalResults": 2}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/categories/OPTIONS/instruments"))
+        .and(header("Version", "1"))
+        .and(query_param("pageNumber", "0"))
+        .and(query_param("pageSize", "1000"))
+        .and(query_param("referenceEpic", "IX.D.STXE.CASH.IP"))
+        .and(query_param("maturityType", "DAILY"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "instruments": [{"epic": "DO.D.DSTXE.75.IP", "optionType": "CALL", "strikeLevel": 5880.0}],
+            "metadata": {"pageNumber": 0, "pageSize": 1000, "totalPages": 1, "totalResults": 1}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/categories/OPTIONS/instruments"))
+        .and(header("Version", "1"))
+        .and(query_param("pageNumber", "0"))
+        .and(query_param("pageSize", "1000"))
+        .and(query_param("referenceEpic", "IX.D.STXE.CASH.IP"))
+        .and(query_param("maturityType", "MONTHLY"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "instruments": [{"epic": "OP.D.STXE4.3500P.IP", "optionType": "PUT", "strikeLevel": 3500.0}],
+            "metadata": {"pageNumber": 0, "pageSize": 1000, "totalPages": 1, "totalResults": 1}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
     let markets = client.get_all_markets().await?;
-    assert_eq!(markets.len(), 1);
-    assert_eq!(markets[0].epic, "OP.D.STXE4.3500P.IP");
+    let epics: Vec<&str> = markets.iter().map(|m| m.epic.as_str()).collect();
+    assert_eq!(epics, vec!["DO.D.DSTXE.75.IP", "OP.D.STXE4.3500P.IP"]);
     Ok(())
 }
 

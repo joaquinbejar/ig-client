@@ -281,6 +281,20 @@ pub struct MarketData {
         skip_serializing_if = "Option::is_none"
     )]
     pub market_subtype: Option<String>,
+    /// Option strike level supplied by IG UK `OPTIONS` drill-down listings.
+    #[serde(
+        rename = "strikeLevel",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub strike_level: Option<f64>,
+    /// Option side (`CALL` or `PUT`) supplied by IG UK `OPTIONS` drill-down listings.
+    #[serde(
+        rename = "optionType",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub option_type: Option<String>,
 }
 
 /// Converts a category listing without substituting unrelated market fields.
@@ -327,6 +341,8 @@ impl From<CategoryInstrument> for MarketData {
             popularity: instrument.popularity,
             market_type: instrument.market_type,
             market_subtype: instrument.market_subtype,
+            strike_level: instrument.strike_level,
+            option_type: instrument.option_type,
         }
     }
 }
@@ -334,36 +350,40 @@ impl From<CategoryInstrument> for MarketData {
 impl MarketData {
     /// Checks if the current financial instrument is a call option.
     ///
-    /// A call option is a financial derivative that gives the holder the right (but not the obligation)
-    /// to buy an underlying asset at a specified price within a specified time period. This method checks
-    /// whether the instrument represented by this instance is a call option by inspecting the `instrument_name`
-    /// field.
+    /// Prefers the explicit `option_type` field when present (IG UK `OPTIONS`
+    /// drill-down contracts omit `instrumentName`), falling back to checking
+    /// whether `instrument_name` contains `"CALL"` for EU listings.
     ///
     /// # Returns
     ///
-    /// * `true` if the instrument's name contains the substring `"CALL"`, indicating it is a call option.
+    /// * `true` if the instrument is a call option.
     /// * `false` otherwise.
     ///
     #[must_use]
     #[inline]
     pub fn is_call(&self) -> bool {
+        if let Some(option_type) = self.option_type.as_deref() {
+            return option_type.eq_ignore_ascii_case("CALL");
+        }
         self.instrument_name.contains("CALL")
     }
 
     /// Checks if the financial instrument is a "PUT" option.
     ///
-    /// This method examines the `instrument_name` field of the struct to determine
-    /// if it contains the substring "PUT". If the substring is found, the method
-    /// returns `true`, indicating that the instrument is categorized as a "PUT" option.
-    /// Otherwise, it returns `false`.
+    /// Prefers the explicit `option_type` field when present (IG UK `OPTIONS`
+    /// drill-down contracts omit `instrumentName`), falling back to checking
+    /// whether `instrument_name` contains `"PUT"` for EU listings.
     ///
     /// # Returns
-    /// * `true` - If `instrument_name` contains the substring "PUT".
-    /// * `false` - If `instrument_name` does not contain the substring "PUT".
+    /// * `true` - If the instrument is a put option.
+    /// * `false` - Otherwise.
     ///
     #[must_use]
     #[inline]
     pub fn is_put(&self) -> bool {
+        if let Some(option_type) = self.option_type.as_deref() {
+            return option_type.eq_ignore_ascii_case("PUT");
+        }
         self.instrument_name.contains("PUT")
     }
 }
@@ -1222,6 +1242,12 @@ mod tests {
         assert_eq!(reparsed, inst);
         assert!(serialized.contains("\"strikeLevel\":3500.0"));
         assert!(serialized.contains("\"optionType\":\"PUT\""));
+
+        let market = MarketData::from(inst);
+        assert_eq!(market.strike_level, Some(3500.0));
+        assert_eq!(market.option_type.as_deref(), Some("PUT"));
+        assert!(market.is_put());
+        assert!(!market.is_call());
     }
 
     #[test]
