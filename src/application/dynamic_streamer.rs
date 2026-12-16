@@ -17,7 +17,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::sync::{Notify, RwLock, mpsc};
+use tokio::sync::{Mutex, Notify, RwLock, mpsc, watch};
 use tracing::{debug, info, warn};
 
 /// How long [`DynamicMarketStreamer::reconnect`] waits for the previous
@@ -88,11 +88,15 @@ pub struct DynamicMarketStreamer {
     is_connected: Arc<RwLock<bool>>,
     /// Shutdown signal for current connection
     shutdown_signal: Arc<RwLock<Option<Arc<Notify>>>>,
-    /// Completion handshake for the current connection task: notified once the
-    /// task has closed its Lightstreamer session and is about to exit. This is
-    /// what lets [`reconnect`](Self::reconnect) wait for the old connection
-    /// instead of sleeping for a guessed interval.
-    stopped_signal: Arc<RwLock<Option<Arc<Notify>>>>,
+    /// Completion handshake for the current connection task: flips to `true`
+    /// once the task has closed its Lightstreamer session and is about to exit.
+    /// Using a `watch` channel allows any number of concurrent waiters to
+    /// observe completion reliably.
+    stopped_signal: Arc<RwLock<Option<watch::Receiver<bool>>>>,
+    /// Serializes `start`, `reconnect`, and `disconnect` across all clones so
+    /// repeated or concurrent calls never spawn duplicate sessions or leak old
+    /// shutdown handles.
+    lifecycle_lock: Arc<Mutex<()>>,
     /// Monotonic connection generation. Bumped on every `start_internal`; a
     /// connection task only clears `is_connected` on exit if its captured
     /// generation is still current, so a superseded task tearing down its old
@@ -136,6 +140,7 @@ impl DynamicMarketStreamer {
             is_connected: Arc::new(RwLock::new(false)),
             shutdown_signal: Arc::new(RwLock::new(None)),
             stopped_signal: Arc::new(RwLock::new(None)),
+            lifecycle_lock: Arc::new(Mutex::new(())),
             generation: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -312,22 +317,21 @@ impl DynamicMarketStreamer {
     /// opened once the old one has closed. There is no timed sleep here — the
     /// wait is bounded by [`SHUTDOWN_GRACE`] purely so a wedged teardown cannot
     /// stall the caller forever.
-    async fn reconnect(&self) -> Result<(), AppError> {
-        info!("Reconnecting with updated EPIC list...");
-
-        // Signal shutdown to the current connection and take its completion
-        // handshake. Both guards are scoped: nothing is held across the await.
+    /// Signals the active connection (if any) to shut down and waits up to
+    /// [`SHUTDOWN_GRACE`] for its teardown handshake. Caller MUST hold
+    /// `self.lifecycle_lock`.
+    async fn stop_active_locked(&self) {
         let stopped = {
-            let shutdown_lock = self.shutdown_signal.read().await;
-            if let Some(signal) = shutdown_lock.as_ref() {
+            let mut shutdown_lock = self.shutdown_signal.write().await;
+            if let Some(signal) = shutdown_lock.take() {
                 signal.notify_one();
             }
-            let stopped_lock = self.stopped_signal.read().await;
-            stopped_lock.as_ref().map(Arc::clone)
+            let mut stopped_lock = self.stopped_signal.write().await;
+            stopped_lock.take()
         };
 
-        if let Some(stopped) = stopped
-            && tokio::time::timeout(SHUTDOWN_GRACE, stopped.notified())
+        if let Some(mut stopped) = stopped
+            && tokio::time::timeout(SHUTDOWN_GRACE, stopped.wait_for(|&done| done))
                 .await
                 .is_err()
         {
@@ -336,18 +340,26 @@ impl DynamicMarketStreamer {
                 "previous streaming connection did not confirm shutdown in time; continuing"
             );
         }
+        *self.is_connected.write().await = false;
+    }
 
-        // Start new connection
+    async fn reconnect(&self) -> Result<(), AppError> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        info!("Reconnecting with updated EPIC list...");
+
+        self.stop_active_locked().await;
+
+        // Start new connection if EPICs remain
         let epics = self.get_epics().await;
         if !epics.is_empty() {
-            self.start_internal().await?;
+            self.start_internal_locked().await?;
         }
 
         Ok(())
     }
 
-    /// Internal method to start connection.
-    async fn start_internal(&self) -> Result<(), AppError> {
+    /// Internal method to start connection. Caller MUST hold `self.lifecycle_lock`.
+    async fn start_internal_locked(&self) -> Result<(), AppError> {
         let epics = self.get_epics().await;
 
         if epics.is_empty() {
@@ -358,8 +370,9 @@ impl DynamicMarketStreamer {
         info!("Starting connection with {} EPICs", epics.len());
 
         // Claim a new connection generation. The task spawned below owns this
-        // number; a later `start_internal` bumps it, marking any earlier task as
-        // superseded so it will not clobber `is_connected` on teardown.
+        // number; a later `start_internal_locked` bumps it, marking any earlier
+        // task as superseded so it will not clobber `is_connected` or forward
+        // duplicate ticks on teardown.
         let my_generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
 
         // Create new client
@@ -369,15 +382,18 @@ impl DynamicMarketStreamer {
         let fields = self.fields.clone();
         let mut receiver = new_client.market_subscribe(epics.clone(), fields).await?;
 
-        // Forward updates to the main channel. The task ends on its own when
-        // the connection closes (which closes `receiver`) or when the consumer
-        // drops the shared receiver, so it needs no separate shutdown path.
+        // Forward updates to the main channel. Guarded by generation so a
+        // superseded forwarder can never emit duplicate ticks.
         let forwarder = {
             let price_tx = self.price_tx.read().await;
+            let gen_ref = Arc::clone(&self.generation);
             price_tx.as_ref().map(|tx| {
                 let tx = tx.clone();
                 tokio::spawn(async move {
                     while let Some(price_data) = receiver.recv().await {
+                        if gen_ref.load(Ordering::SeqCst) != my_generation {
+                            break;
+                        }
                         if tx.send(price_data).is_err() {
                             warn!("Failed to send price update: receiver dropped");
                             break;
@@ -390,9 +406,9 @@ impl DynamicMarketStreamer {
 
         // Create new shutdown signal and its completion handshake
         let signal = Arc::new(Notify::new());
-        let stopped = Arc::new(Notify::new());
+        let (stopped_tx, stopped_rx) = tokio::sync::watch::channel(false);
         *self.shutdown_signal.write().await = Some(Arc::clone(&signal));
-        *self.stopped_signal.write().await = Some(Arc::clone(&stopped));
+        *self.stopped_signal.write().await = Some(stopped_rx);
 
         // Mark as connected
         *self.is_connected.write().await = true;
@@ -401,31 +417,16 @@ impl DynamicMarketStreamer {
         let is_connected = Arc::clone(&self.is_connected);
         let generation = Arc::clone(&self.generation);
 
-        // Move the freshly-built client (and its matching shutdown signal) INTO
-        // the task by value. Handing off through the shared `self.client` slot
-        // would race: a second `start_internal` could overwrite the slot before
-        // this task takes it, so the task would connect the wrong client while
-        // parked on this task's (now-stale) signal. Owning the client here binds
-        // each task to exactly the client and signal it was created with, and
-        // the connection still runs without holding any lock.
         tokio::spawn(async move {
             let mut c = new_client;
             let result = {
                 let r = c.connect(Some(signal)).await;
-                // The connection has ended (shutdown signal or error): close the
-                // Lightstreamer session and drain its converter tasks, then drop
-                // the owned client so it is never left half-open.
                 if let Err(e) = c.disconnect().await {
                     tracing::error!("Error closing streamer session: {}", e);
                 }
                 r
             };
 
-            // Mark as disconnected only if we are still the current generation.
-            // A newer `start_internal` (from reconnect on add/remove/clear) may
-            // have already brought up a fresh connection while this superseded
-            // task was still tearing its old one down; clobbering the flag here
-            // would leave the streamer reporting disconnected while live.
             if generation.load(Ordering::SeqCst) == my_generation {
                 *is_connected.write().await = false;
             }
@@ -435,18 +436,13 @@ impl DynamicMarketStreamer {
                 Err(e) => tracing::error!("Connection task failed: {:?}", e),
             }
 
-            // The forwarder's upstream channel is closed by the teardown above,
-            // so it is already finishing; awaiting it keeps the handshake
-            // honest, i.e. nothing from this connection is still in flight when
-            // `reconnect` proceeds.
             if let Some(forwarder) = forwarder
                 && let Err(e) = forwarder.await
             {
                 warn!(error = %e, "price forwarding task did not exit cleanly");
             }
 
-            // Tell a waiting `reconnect` that this connection is fully closed.
-            stopped.notify_one();
+            let _ = stopped_tx.send(true);
         });
 
         info!("Connection task started in background");
@@ -455,8 +451,10 @@ impl DynamicMarketStreamer {
 
     /// Starts the connection to the Lightstreamer server and subscribes to all initial EPICs.
     ///
-    /// This method subscribes to all EPICs in the subscription list and then spawns a background
-    /// task to maintain the connection. This allows dynamic subscription management while connected.
+    /// This method is idempotent when a connection is already active: repeated
+    /// or concurrent calls across clones return `Ok(())` without spawning a
+    /// duplicate session. Call [`disconnect`](Self::disconnect) first to force
+    /// a fresh session.
     ///
     /// # Returns
     ///
@@ -472,7 +470,12 @@ impl DynamicMarketStreamer {
     /// tokio::signal::ctrl_c().await?;
     /// ```
     pub async fn start(&mut self) -> Result<(), AppError> {
-        self.start_internal().await
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        if *self.is_connected.read().await {
+            debug!("DynamicMarketStreamer is already connected; ignoring duplicate start");
+            return Ok(());
+        }
+        self.start_internal_locked().await
     }
 
     /// Connects to the Lightstreamer server and blocks until shutdown.
@@ -527,19 +530,8 @@ impl DynamicMarketStreamer {
     /// streamer.disconnect().await?;
     /// ```
     pub async fn disconnect(&mut self) -> Result<(), AppError> {
-        // Signal shutdown to the current connection task. The task owns its
-        // `StreamerClient` by value, so once its `connect` returns (woken by this
-        // signal's stored permit even if it has not started awaiting yet) it
-        // closes the Lightstreamer session itself. The guard is scoped so it is
-        // never held across an `.await`.
-        {
-            let shutdown_lock = self.shutdown_signal.read().await;
-            if let Some(signal) = shutdown_lock.as_ref() {
-                signal.notify_one();
-            }
-        }
-
-        *self.is_connected.write().await = false;
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        self.stop_active_locked().await;
         info!("Disconnected from Lightstreamer server");
         Ok(())
     }
@@ -555,6 +547,7 @@ impl Clone for DynamicMarketStreamer {
             is_connected: Arc::clone(&self.is_connected),
             shutdown_signal: Arc::clone(&self.shutdown_signal),
             stopped_signal: Arc::clone(&self.stopped_signal),
+            lifecycle_lock: Arc::clone(&self.lifecycle_lock),
             generation: Arc::clone(&self.generation),
         }
     }
@@ -834,5 +827,42 @@ mod tests {
             !*streamer.is_connected.read().await,
             "the current generation's teardown must clear is_connected"
         );
+    }
+
+    /// Regression for #135: calling `start()` when already connected is a
+    /// no-op (idempotent) across clones, and `disconnect()` waits for the
+    /// `watch`-based teardown handshake cleanly.
+    #[tokio::test]
+    async fn test_start_is_idempotent_when_connected_and_disconnect_awaits_handshake() {
+        let mut streamer = DynamicMarketStreamer::new(HashSet::new());
+        streamer.epics.write().await.insert(TEST_EPIC.to_string());
+        *streamer.is_connected.write().await = true;
+        let gen_before = streamer.generation.fetch_add(1, Ordering::SeqCst) + 1;
+
+        let signal = Arc::new(Notify::new());
+        let (stopped_tx, stopped_rx) = tokio::sync::watch::channel(false);
+        *streamer.shutdown_signal.write().await = Some(Arc::clone(&signal));
+        *streamer.stopped_signal.write().await = Some(stopped_rx);
+
+        // Calling start() again while connected must be a no-op without bumping
+        // generation or overwriting shutdown handles.
+        let mut clone = streamer.clone();
+        streamer.start().await.expect("duplicate start is ok");
+        clone.start().await.expect("clone duplicate start is ok");
+        assert_eq!(streamer.generation.load(Ordering::SeqCst), gen_before);
+
+        // Spawn a mock connection task that completes its watch handshake when
+        // signalled.
+        let conn_task = tokio::spawn(async move {
+            signal.notified().await;
+            let _ = stopped_tx.send(true);
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), streamer.disconnect())
+            .await
+            .expect("disconnect completes within timeout")
+            .expect("disconnect succeeds");
+        assert!(!*streamer.is_connected.read().await);
+        conn_task.await.expect("mock connection task exited");
     }
 }
