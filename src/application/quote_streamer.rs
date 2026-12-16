@@ -99,16 +99,20 @@ impl StreamQuote {
     /// publish stale prices or advance `received_at`.
     ///
     /// # Errors
-    /// Returns the parse error string when the Lightstreamer payload cannot be
-    /// decoded into [`PriceData`].
-    pub fn try_from_streaming_update(epic: &str, update: &StreamingUpdate) -> Result<Self, String> {
+    /// Returns [`AppError::Deserialization`] when the Lightstreamer payload
+    /// cannot be decoded into [`PriceData`].
+    pub(crate) fn try_from_streaming_update(
+        epic: &str,
+        update: &StreamingUpdate,
+    ) -> Result<Self, AppError> {
         let data = PriceData::from_fields(
             update.item_name.as_deref(),
             update.item_pos,
             update.is_snapshot,
             &update.fields,
             &update.changed_fields,
-        )?;
+        )
+        .map_err(AppError::Deserialization)?;
         Ok(Self::from_price_data(epic, &data))
     }
 
@@ -337,13 +341,20 @@ impl QuoteStreamer {
         let task = tokio::spawn(async move {
             loop {
                 if *shutdown.borrow_and_update() {
+                    let _ = tx.send(None);
                     return;
                 }
                 let event = tokio::select! {
-                    _ = shutdown.changed() => return,
+                    _ = shutdown.changed() => {
+                        let _ = tx.send(None);
+                        return;
+                    }
                     event = updates.next() => event,
                 };
-                let Some(event) = event else { return };
+                let Some(event) = event else {
+                    let _ = tx.send(None);
+                    return;
+                };
                 match event {
                     SubscriptionEvent::Update(update) => {
                         let streaming_update = StreamingUpdate::from(update.as_ref());
@@ -362,11 +373,36 @@ impl QuoteStreamer {
                             }
                         }
                     }
+                    // Continuity-loss events: invalidate the cached quote so
+                    // callers never read a stale price from a replaced session,
+                    // cleared snapshot, deferred bind, or undecodable frame.
+                    SubscriptionEvent::Activated { .. } => {
+                        debug!(epic = %name, "quote subscription activated; awaiting fresh snapshot");
+                        if tx.send(None).is_err() {
+                            return;
+                        }
+                    }
+                    SubscriptionEvent::SnapshotCleared { .. }
+                    | SubscriptionEvent::Deferred { .. }
+                    | SubscriptionEvent::Undecodable { .. } => {
+                        warn!(
+                            epic = %name,
+                            event = ?event,
+                            "quote subscription continuity lost; invalidating cached quote"
+                        );
+                        if tx.send(None).is_err() {
+                            return;
+                        }
+                    }
                     SubscriptionEvent::Rejected(e) => {
                         warn!(epic = %name, error = %e, "IG refused the quote subscription");
+                        let _ = tx.send(None);
                         return;
                     }
-                    SubscriptionEvent::Unsubscribed => return,
+                    SubscriptionEvent::Unsubscribed => {
+                        let _ = tx.send(None);
+                        return;
+                    }
                     other => debug!(epic = %name, event = ?other, "quote subscription event"),
                 }
             }
@@ -444,15 +480,16 @@ impl QuoteStreamer {
     /// Returns [`AppError::WebSocketError`] when the session does not close
     /// cleanly; the tasks are stopped either way.
     pub async fn close(&self) -> Result<(), AppError> {
-        // Transition to `Closed`, drain entries, take the open session, and
-        // publish shutdown *under the state lock* using `send_replace` (which
-        // persists `true` even when zero receivers exist yet). Join tasks and
-        // disconnect *outside* the lock so concurrent callers never block on
-        // teardown.
+        // Publish shutdown BEFORE acquiring `state.lock()` using `send_replace`
+        // (which persists `true` even when zero receivers exist yet), so any
+        // in-flight subscription setup holding `state` sees shutdown
+        // immediately when it subscribes. Then transition to `Closed`, drain
+        // entries, and take the open session under the lock, and join tasks /
+        // disconnect *outside* the lock.
+        self.inner.shutdown_tx.send_replace(true);
         let (drained_entries, open_session) = {
             let mut guard = self.inner.state.lock().await;
             let (state, entries) = &mut *guard;
-            self.inner.shutdown_tx.send_replace(true);
             let drained: Vec<Entry> = entries.drain().map(|(_, entry)| entry).collect();
             let session = match std::mem::replace(state, State::Closed) {
                 State::Open(session) => Some(session),
@@ -616,18 +653,34 @@ mod tests {
         let client = Client::with_config(cfg).expect("client builds");
         let streamer = QuoteStreamer::new(client, NonZeroUsize::new(4).expect("non-zero"));
 
-        // Register a silent task that mirrors a subscription task spawned while
-        // `close()` transitions state under the lock.
-        let mut shutdown_rx = streamer.inner.shutdown_tx.subscribe();
-        let task = tokio::spawn(async move {
-            if *shutdown_rx.borrow_and_update() {
-                return;
-            }
-            let _ = shutdown_rx.changed().await;
-        });
-        {
-            let (_tx, rx) = watch::channel(None::<StreamQuote>);
+        // Pause setup while holding the state lock, start `close()` from
+        // another clone so `shutdown_tx.send_replace(true)` runs BEFORE the
+        // silent task subscribes, then register that silent task and release
+        // the lock. Both `close()` and the late task must exit cleanly.
+        let (tx_exited, rx_exited) = tokio::sync::oneshot::channel::<()>();
+        let close_handle = {
             let mut guard = streamer.inner.state.lock().await;
+            let clone1 = streamer.clone();
+            let handle = tokio::spawn(async move { clone1.close().await });
+            // Wait until `close()` has broadcast `true` on `shutdown_tx` and is
+            // blocked waiting for `state.lock()`.
+            let mut probe = streamer.inner.shutdown_tx.subscribe();
+            tokio::time::timeout(Duration::from_secs(1), probe.wait_for(|&closed| closed))
+                .await
+                .expect("close must signal shutdown_tx before acquiring state lock")
+                .expect("shutdown channel open");
+
+            // Now subscribe AFTER `send_replace(true)` and register a silent task.
+            let mut late_rx = streamer.inner.shutdown_tx.subscribe();
+            let task = tokio::spawn(async move {
+                if *late_rx.borrow_and_update() {
+                    let _ = tx_exited.send(());
+                    return;
+                }
+                let _ = late_rx.changed().await;
+                let _ = tx_exited.send(());
+            });
+            let (_tx, rx) = watch::channel(None::<StreamQuote>);
             guard.1.insert(
                 "IX.D.FTSE.DAILY.IP".to_string(),
                 Entry {
@@ -636,18 +689,23 @@ mod tests {
                     last_used: Instant::now(),
                 },
             );
-        }
+            handle
+        };
 
-        // Concurrent + sequential close calls must complete quickly.
-        let clone1 = streamer.clone();
+        // Concurrent second close + the in-flight first close must both finish.
         let clone2 = streamer.clone();
         let (r1, r2) = tokio::time::timeout(Duration::from_secs(2), async move {
-            tokio::join!(clone1.close(), clone2.close())
+            let (first, second) = tokio::join!(close_handle, clone2.close());
+            (first.expect("first close task joined"), second)
         })
         .await
         .expect("concurrent close must not deadlock");
         assert!(r1.is_ok(), "first close: {r1:?}");
         assert!(r2.is_ok(), "second close: {r2:?}");
+        tokio::time::timeout(Duration::from_secs(1), rx_exited)
+            .await
+            .expect("late-subscribed silent task must exit on close")
+            .expect("exit signal sent");
         assert!(streamer.epics().await.is_empty());
 
         // Subsequent quote() must fail immediately with closed error.

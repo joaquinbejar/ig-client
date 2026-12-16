@@ -57,6 +57,16 @@
   interpreting them in the local machine timezone (#130).
 - Batch `HistoricalPricesDatabaseService::store_prices` using PostgreSQL
   `UNNEST` in chunks of 500 with intra-batch deduplication (#141).
+- Preserve previous quote age on malformed PRICE updates and invalidate cached
+  quotes in `QuoteStreamer` on continuity-loss events (`Activated`,
+  `SnapshotCleared`, `Deferred`, `Undecodable`, `Rejected`, `Unsubscribed`)
+  (#133).
+- Make `QuoteStreamer::close()` idempotent and safe against tasks subscribed
+  concurrently with shutdown (#134).
+- Make `DynamicMarketStreamer::start()` idempotent, release `lifecycle_lock`
+  during network setup with cancellable startup and EPIC reconciliation,
+  invalidate generation on teardown, and surface typed shutdown errors when
+  teardown fails or times out (#135).
 
 ## [0.21.3] - 2026-12-04
 
