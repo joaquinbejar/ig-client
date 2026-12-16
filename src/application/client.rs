@@ -42,9 +42,8 @@ use crate::model::responses::{
 use crate::model::retry::{RequestPolicy, backoff_delay};
 #[cfg(feature = "streaming")]
 use crate::model::streaming::{
-    StreamingAccountDataField, StreamingChartField, StreamingMarketField, StreamingPriceField,
-    get_streaming_account_data_fields, get_streaming_chart_fields, get_streaming_market_fields,
-    get_streaming_price_fields,
+    StreamingAccountDataField, StreamingChartField, StreamingPriceField,
+    get_streaming_account_data_fields, get_streaming_chart_fields, get_streaming_price_fields,
 };
 #[cfg(feature = "streaming")]
 use crate::presentation::account::AccountFields;
@@ -2194,79 +2193,6 @@ impl StreamerClient {
         self.converter_tasks.push(handle);
 
         Ok(rx)
-    }
-
-    /// Subscribes to market data updates for the specified instruments.
-    ///
-    /// This method creates a subscription to receive real-time market data updates
-    /// for the given EPICs and returns a channel receiver for consuming the updates.
-    ///
-    /// # IG demo refuses `MARKET:` items
-    ///
-    /// IG's demo Lightstreamer servers refuse every `MARKET:{epic}` group with
-    /// code 21 ("Invalid group"), whatever the EPIC: measured on 2026-10-23 and
-    /// again on 2026-11-26 on an IG UK demo account, where `CS.D.EURUSD.CFD.IP`,
-    /// `IX.D.FTSE.DAILY.IP` and index options were all refused, alone and grouped.
-    /// The refusal arrives after the session opens, as an error log and a closed
-    /// receiver, not as an `Err` from this call. Use [`Self::price_subscribe`]
-    /// (`PRICE:{account}:{epic}` on the `Pricing` adapter), which IG serves on the
-    /// same account; its `NET_CHG`, `BIDPRICE1`, `ASKPRICE1`, `TIMESTAMP` and
-    /// `DLG_FLAG` fields cover what this subscription offers.
-    ///
-    /// # Arguments
-    ///
-    /// * `epics` - List of instrument EPICs to subscribe to
-    /// * `fields` - Set of market data fields to receive (e.g., BID, OFFER, etc.)
-    ///
-    /// # Returns
-    ///
-    /// Returns a receiver channel for `PriceData` updates, or an error if
-    /// the subscription setup failed.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AppError::InvalidInput`] if `epics` or `fields` is empty or
-    /// contains a name Lightstreamer rejects, and [`AppError::WebSocketError`]
-    /// if the session cannot be opened or the subscription cannot be sent.
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// let mut receiver = client.market_subscribe(
-    ///     vec!["IX.D.DAX.DAILY.IP".to_string()],
-    ///     fields
-    /// ).await?;
-    ///
-    /// tokio::spawn(async move {
-    ///     while let Some(price_data) = receiver.recv().await {
-    ///         println!("Price update: {:?}", price_data);
-    ///     }
-    /// });
-    /// ```
-    pub async fn market_subscribe(
-        &mut self,
-        epics: Vec<String>,
-        fields: HashSet<StreamingMarketField>,
-    ) -> Result<mpsc::UnboundedReceiver<PriceData>, AppError> {
-        let epic_count = epics.len();
-        let items: Vec<String> = epics
-            .into_iter()
-            .map(|epic| format!("MARKET:{epic}"))
-            .collect();
-        let subscription = Subscription::new(
-            SubscriptionMode::Merge,
-            ItemGroup::from_items(items)?,
-            FieldSchema::from_fields(get_streaming_market_fields(&fields))?,
-        )
-        .with_snapshot(Snapshot::On);
-
-        let receiver = self
-            .subscribe_and_convert(subscription, "market", |update| PriceData::from(update))
-            .await?;
-        self.has_market_stream_subs = true;
-
-        info!("Market subscription created for {epic_count} instruments");
-        Ok(receiver)
     }
 
     /// Subscribes to trade updates for the account.

@@ -15,7 +15,7 @@
 
 use ig_client::application::dynamic_streamer::DynamicMarketStreamer;
 use ig_client::error::AppError;
-use ig_client::model::streaming::StreamingMarketField;
+use ig_client::model::streaming::StreamingPriceField;
 use ig_client::prelude::setup_logger;
 use std::collections::HashSet;
 use tokio::time::{Duration, sleep};
@@ -28,18 +28,12 @@ async fn main() -> Result<(), AppError> {
 
     info!("Starting dynamic market streaming example...");
 
-    // Define which market fields we want to receive
+    // Define which `PRICE` fields we want to receive
     let fields = HashSet::from([
-        StreamingMarketField::Bid, // Bid price
-                                   // StreamingMarketField::Offer,       // Offer/Ask price
-                                   // StreamingMarketField::High,        // High price
-                                   // StreamingMarketField::Low,         // Low price
-                                   // StreamingMarketField::MidOpen,     // Mid open price
-                                   // StreamingMarketField::Change,      // Price change
-                                   // StreamingMarketField::ChangePct,   // Percentage change
-                                   // StreamingMarketField::UpdateTime,  // Last update time
-                                   // StreamingMarketField::MarketDelay, // Market delay
-                                   // StreamingMarketField::MarketState, // Market state (TRADEABLE, etc.)
+        StreamingPriceField::BidPrice1,
+        StreamingPriceField::AskPrice1,
+        StreamingPriceField::DlgFlag,
+        StreamingPriceField::Timestamp,
     ]);
 
     // Create the dynamic streamer

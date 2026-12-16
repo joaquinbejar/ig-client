@@ -14,7 +14,7 @@
 
 use ig_client::application::client::StreamerClient;
 use ig_client::error::AppError;
-use ig_client::model::streaming::StreamingMarketField;
+use ig_client::model::streaming::StreamingPriceField;
 use ig_client::prelude::setup_logger;
 use std::collections::HashSet;
 use tracing::info;
@@ -36,23 +36,20 @@ async fn main() -> Result<(), AppError> {
         "IX.D.DOW.DAILY.IP".to_string(),  // Wall Street
     ];
 
-    // Define which fields we want to receive
+    // Define which `PRICE` fields we want to receive
     let fields = HashSet::from([
-        StreamingMarketField::Bid,
-        StreamingMarketField::Offer,
-        StreamingMarketField::High,
-        StreamingMarketField::Low,
-        StreamingMarketField::MidOpen,
-        StreamingMarketField::Change,
-        StreamingMarketField::ChangePct,
-        StreamingMarketField::UpdateTime,
-        StreamingMarketField::MarketDelay,
-        StreamingMarketField::MarketState,
+        StreamingPriceField::BidPrice1,
+        StreamingPriceField::AskPrice1,
+        StreamingPriceField::High,
+        StreamingPriceField::Low,
+        StreamingPriceField::MidOpen,
+        StreamingPriceField::Timestamp,
+        StreamingPriceField::DlgFlag,
     ]);
 
     // Set up the subscription (non-blocking)
-    info!("Setting up market data subscription...");
-    let mut receiver = client.market_subscribe(epics.clone(), fields).await?;
+    info!("Setting up price data subscription...");
+    let mut receiver = client.price_subscribe(epics.clone(), fields).await?;
 
     // Spawn a task to handle incoming market data updates
     tokio::spawn(async move {
@@ -62,7 +59,7 @@ async fn main() -> Result<(), AppError> {
     });
 
     // You can add more subscriptions here if needed
-    // client.market_subscribe(...).await?;
+    // client.price_subscribe(...).await?;
 
     // Connect and maintain the connection
     // This will block until SIGINT/SIGTERM or connection failure

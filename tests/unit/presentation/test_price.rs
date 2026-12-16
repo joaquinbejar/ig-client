@@ -62,7 +62,7 @@ fn test_price_data_default() {
 #[test]
 fn test_price_data_display() {
     let price = PriceData {
-        item_name: "MARKET:TEST".to_string(),
+        item_name: "PRICE:ACC:TEST".to_string(),
         item_pos: 1,
         fields: PriceFields::default(),
         changed_fields: PriceFields::default(),
@@ -76,7 +76,7 @@ fn test_price_data_display() {
 #[test]
 fn test_price_data_from_item_update_empty() {
     let item_update = StreamingUpdate {
-        item_name: Some("MARKET:TEST".to_string()),
+        item_name: Some("PRICE:ACC:TEST".to_string()),
         item_pos: 1,
         is_snapshot: false,
         fields: HashMap::new(),
@@ -94,7 +94,7 @@ fn test_price_data_from_item_update_with_bid_offer() {
     fields.insert("OFFER".to_string(), Some("101.0".to_string()));
 
     let item_update = StreamingUpdate {
-        item_name: Some("MARKET:TEST".to_string()),
+        item_name: Some("PRICE:ACC:TEST".to_string()),
         item_pos: 1,
         is_snapshot: true,
         fields: fields.clone(),
@@ -106,7 +106,7 @@ fn test_price_data_from_item_update_with_bid_offer() {
 
     let price_data = result.unwrap();
     let json = serde_json::to_string(&price_data).unwrap();
-    assert!(json.contains("MARKET:TEST"));
+    assert!(json.contains("PRICE:ACC:TEST"));
 }
 
 #[test]
@@ -124,7 +124,7 @@ fn test_price_data_from_item_update_with_all_fields() {
     fields.insert("MARKET_STATE".to_string(), Some("TRADEABLE".to_string()));
 
     let item_update = StreamingUpdate {
-        item_name: Some("MARKET:FULL".to_string()),
+        item_name: Some("PRICE:ACC:FULL".to_string()),
         item_pos: 2,
         is_snapshot: true,
         fields: fields.clone(),
@@ -141,7 +141,7 @@ fn test_price_data_from_item_update_invalid_float() {
     fields.insert("BID".to_string(), Some("invalid".to_string()));
 
     let item_update = StreamingUpdate {
-        item_name: Some("MARKET:TEST".to_string()),
+        item_name: Some("PRICE:ACC:TEST".to_string()),
         item_pos: 1,
         is_snapshot: false,
         fields,
@@ -174,7 +174,7 @@ fn test_price_data_from_item_update_empty_strings() {
     fields.insert("OFFER".to_string(), Some("".to_string()));
 
     let item_update = StreamingUpdate {
-        item_name: Some("MARKET:TEST".to_string()),
+        item_name: Some("PRICE:ACC:TEST".to_string()),
         item_pos: 1,
         is_snapshot: false,
         fields,
@@ -194,7 +194,7 @@ fn test_price_data_from_item_update_with_changed_fields() {
     changed_fields.insert("BID".to_string(), Some("101.0".to_string()));
 
     let item_update = StreamingUpdate {
-        item_name: Some("MARKET:TEST".to_string()),
+        item_name: Some("PRICE:ACC:TEST".to_string()),
         item_pos: 1,
         is_snapshot: false,
         fields,
@@ -208,7 +208,7 @@ fn test_price_data_from_item_update_with_changed_fields() {
 #[test]
 fn test_price_data_clone() {
     let price = PriceData {
-        item_name: "MARKET:TEST".to_string(),
+        item_name: "PRICE:ACC:TEST".to_string(),
         item_pos: 1,
         fields: PriceFields::default(),
         changed_fields: PriceFields::default(),
@@ -230,7 +230,7 @@ fn test_price_data_from_item_update_empty_dlg_flag_is_none() {
     fields.insert("BID".to_string(), Some("100.5".to_string()));
 
     let item_update = StreamingUpdate {
-        item_name: Some("MARKET:TEST".to_string()),
+        item_name: Some("PRICE:ACC:TEST".to_string()),
         item_pos: 1,
         is_snapshot: false,
         fields,
@@ -256,7 +256,7 @@ fn test_price_data_from_item_update_null_dlg_flag_is_none() {
     fields.insert("BID".to_string(), Some("100.5".to_string()));
 
     let item_update = StreamingUpdate {
-        item_name: Some("MARKET:TEST".to_string()),
+        item_name: Some("PRICE:ACC:TEST".to_string()),
         item_pos: 1,
         is_snapshot: false,
         fields,
@@ -283,7 +283,7 @@ fn test_price_data_from_item_update_closingsonly_flag() {
     fields.insert("DLG_FLAG".to_string(), Some("CLOSINGSONLY".to_string()));
 
     let item_update = StreamingUpdate {
-        item_name: Some("MARKET:TEST".to_string()),
+        item_name: Some("PRICE:ACC:TEST".to_string()),
         item_pos: 1,
         is_snapshot: false,
         fields,
@@ -306,7 +306,7 @@ fn test_price_data_from_item_update_closingonly_backward_compat() {
     fields.insert("DLG_FLAG".to_string(), Some("CLOSINGONLY".to_string()));
 
     let item_update = StreamingUpdate {
-        item_name: Some("MARKET:TEST".to_string()),
+        item_name: Some("PRICE:ACC:TEST".to_string()),
         item_pos: 1,
         is_snapshot: false,
         fields,
@@ -331,7 +331,7 @@ fn test_price_data_from_item_update_with_net_chg_fields() {
     fields.insert("DELAY".to_string(), Some("0".to_string()));
 
     let item_update = StreamingUpdate {
-        item_name: Some("MARKET:TEST".to_string()),
+        item_name: Some("PRICE:ACC:TEST".to_string()),
         item_pos: 1,
         is_snapshot: true,
         fields,
@@ -354,7 +354,7 @@ fn test_price_data_from_trait_does_not_panic_on_error() {
     fields.insert("DLG_FLAG".to_string(), Some("UNKNOWN_FLAG".to_string()));
 
     let item_update = StreamingUpdate {
-        item_name: Some("MARKET:TEST".to_string()),
+        item_name: Some("PRICE:ACC:TEST".to_string()),
         item_pos: 1,
         is_snapshot: false,
         fields,
@@ -408,7 +408,7 @@ fn test_price_data_from_item_update_market_delay_flag() {
     fields.insert("MARKET_DELAY".to_string(), Some("1".to_string()));
 
     let item_update = StreamingUpdate {
-        item_name: Some("MARKET:TEST".to_string()),
+        item_name: Some("PRICE:ACC:TEST".to_string()),
         item_pos: 1,
         is_snapshot: true,
         fields,
@@ -427,7 +427,7 @@ fn test_price_data_from_item_update_market_delay_invalid_is_error() {
     fields.insert("MARKET_DELAY".to_string(), Some("7".to_string()));
 
     let item_update = StreamingUpdate {
-        item_name: Some("MARKET:TEST".to_string()),
+        item_name: Some("PRICE:ACC:TEST".to_string()),
         item_pos: 1,
         is_snapshot: true,
         fields,
@@ -449,7 +449,7 @@ fn test_price_data_from_item_update_timestamp_is_epoch_millis_i64() {
     fields.insert("TIMESTAMP".to_string(), Some("1700000000123".to_string()));
 
     let item_update = StreamingUpdate {
-        item_name: Some("MARKET:TEST".to_string()),
+        item_name: Some("PRICE:ACC:TEST".to_string()),
         item_pos: 1,
         is_snapshot: true,
         fields,
@@ -469,7 +469,7 @@ fn test_price_data_from_item_update_dlg_flag_with_trailing_spaces() {
     fields.insert("DLG_FLAG".to_string(), Some("DEAL         ".to_string()));
 
     let item_update = StreamingUpdate {
-        item_name: Some("MARKET:TEST".to_string()),
+        item_name: Some("PRICE:ACC:TEST".to_string()),
         item_pos: 1,
         is_snapshot: false,
         fields,

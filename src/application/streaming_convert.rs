@@ -32,7 +32,6 @@
 use crate::error::AppError;
 use crate::presentation::account::AccountData;
 use crate::presentation::chart::ChartData;
-use crate::presentation::market::{MarketFields, PresentationMarketData};
 use crate::presentation::price::PriceData;
 use crate::presentation::trade::TradeData;
 use lightstreamer_rs::{FieldValue, ItemUpdate};
@@ -137,43 +136,6 @@ impl From<&StreamingUpdate> for PriceData {
 }
 
 impl From<&ItemUpdate> for PriceData {
-    fn from(update: &ItemUpdate) -> Self {
-        Self::from(&StreamingUpdate::from(update))
-    }
-}
-
-/// Converts a streaming update into a [`PresentationMarketData`].
-///
-/// # Errors
-/// Returns [`AppError::Deserialization`] when a field fails to parse (e.g. an
-/// unknown market state or an invalid `MARKET_DELAY` value).
-#[must_use = "the parse result must be handled"]
-pub fn market_data_from_item_update(
-    update: &StreamingUpdate,
-) -> Result<PresentationMarketData, AppError> {
-    PresentationMarketData::from_fields(
-        update.item_name.as_deref(),
-        update.item_pos,
-        update.is_snapshot,
-        &update.fields,
-        &update.changed_fields,
-    )
-    .map_err(AppError::Deserialization)
-}
-
-impl From<&StreamingUpdate> for PresentationMarketData {
-    fn from(update: &StreamingUpdate) -> Self {
-        market_data_from_item_update(update).unwrap_or_else(|_| PresentationMarketData {
-            item_name: String::new(),
-            item_pos: 0,
-            fields: MarketFields::default(),
-            changed_fields: MarketFields::default(),
-            is_snapshot: false,
-        })
-    }
-}
-
-impl From<&ItemUpdate> for PresentationMarketData {
     fn from(update: &ItemUpdate) -> Self {
         Self::from(&StreamingUpdate::from(update))
     }
@@ -492,7 +454,7 @@ mod tests {
         changed_fields.insert("BID".to_string(), Some("18000.5".to_string()));
 
         let update = StreamingUpdate {
-            item_name: Some("MARKET:IX.D.DAX.DAILY.IP".to_string()),
+            item_name: Some("PRICE:ACC:IX.D.DAX.DAILY.IP".to_string()),
             item_pos: 3,
             is_snapshot: true,
             fields,

@@ -102,7 +102,7 @@ pub struct PriceFields {
     /// Delayed-data flag (1 = delayed).
     ///
     /// This is IG's `MARKET_DELAY` wire field: a 0/1 flag, not a duration.
-    /// Kept in sync with [`crate::presentation::market::MarketFields::market_delay`],
+    /// Market delay flag (`0` / `1` on wire), when present on a streaming feed.
     /// which parses the same field the same way.
     #[serde(rename = "MARKET_DELAY")]
     #[serde(with = "string_as_bool_opt")]

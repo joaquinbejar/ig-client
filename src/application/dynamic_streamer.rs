@@ -11,7 +11,7 @@
 
 use crate::application::client::StreamerClient;
 use crate::error::AppError;
-use crate::model::streaming::StreamingMarketField;
+use crate::model::streaming::StreamingPriceField;
 use crate::presentation::price::PriceData;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -69,15 +69,15 @@ impl Drop for StartingReservation {
 ///
 /// ```ignore
 /// use ig_client::application::dynamic_streamer::DynamicMarketStreamer;
-/// use ig_client::model::streaming::StreamingMarketField;
+/// use ig_client::model::streaming::StreamingPriceField;
 /// use std::collections::HashSet;
 ///
 /// #[tokio::main]
 /// async fn main() -> Result<(), ig_client::error::AppError> {
 ///     // Create fields to subscribe to
 ///     let fields = HashSet::from([
-///         StreamingMarketField::Bid,
-///         StreamingMarketField::Offer,
+///         StreamingPriceField::BidPrice1,
+///         StreamingPriceField::AskPrice1,
 ///     ]);
 ///
 ///     // Create the dynamic streamer
@@ -109,8 +109,8 @@ impl Drop for StartingReservation {
 pub struct DynamicMarketStreamer {
     /// Set of EPICs currently subscribed
     epics: Arc<RwLock<HashSet<String>>>,
-    /// Market fields to subscribe to
-    fields: HashSet<StreamingMarketField>,
+    /// Price fields to subscribe to (`PRICE:{accountId}:{epic}`)
+    fields: HashSet<StreamingPriceField>,
     /// Channel sender for price updates
     price_tx: Arc<RwLock<Option<mpsc::UnboundedSender<PriceData>>>>,
     /// Channel receiver for price updates (taken on first get_receiver call)
@@ -158,13 +158,13 @@ impl DynamicMarketStreamer {
     ///
     /// ```ignore
     /// let fields = HashSet::from([
-    ///     StreamingMarketField::Bid,
-    ///     StreamingMarketField::Offer,
+    ///     StreamingPriceField::BidPrice1,
+    ///     StreamingPriceField::AskPrice1,
     /// ]);
     /// let streamer = DynamicMarketStreamer::new(fields);
     /// ```
     #[must_use]
-    pub fn new(fields: HashSet<StreamingMarketField>) -> Self {
+    pub fn new(fields: HashSet<StreamingPriceField>) -> Self {
         let (price_tx, price_rx) = mpsc::unbounded_channel();
 
         Self {
@@ -554,7 +554,7 @@ impl DynamicMarketStreamer {
                 }
                 res = async {
                     let mut new_client = StreamerClient::new().await?;
-                    let receiver = new_client.market_subscribe(epics, fields).await?;
+                    let receiver = new_client.price_subscribe(epics, fields).await?;
                     Ok::<_, AppError>((new_client, receiver))
                 } => res.map(Some),
             };

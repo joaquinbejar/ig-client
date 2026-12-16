@@ -11,7 +11,7 @@
 
 use ig_client::application::client::StreamerClient;
 use ig_client::error::AppError;
-use ig_client::model::streaming::StreamingMarketField;
+use ig_client::model::streaming::StreamingPriceField;
 use ig_client::prelude::setup_logger;
 use std::collections::HashSet;
 use tracing::info;
@@ -33,26 +33,23 @@ async fn main() -> Result<(), AppError> {
         "OD.D.OTCWK3EUR.37.IP".to_string(),
     ];
 
-    // Define which market fields we want to receive
+    // Define which price fields we want to receive via `PRICE:{accountId}:{epic}`
     let fields = HashSet::from([
-        StreamingMarketField::Bid,         // Bid price
-        StreamingMarketField::Offer,       // Offer/Ask price
-        StreamingMarketField::High,        // High price
-        StreamingMarketField::Low,         // Low price
-        StreamingMarketField::MidOpen,     // Mid open price
-        StreamingMarketField::Change,      // Price change
-        StreamingMarketField::ChangePct,   // Percentage change
-        StreamingMarketField::UpdateTime,  // Last update time
-        StreamingMarketField::MarketDelay, // Market delay
-        StreamingMarketField::MarketState, // Market state (TRADEABLE, etc.)
+        StreamingPriceField::BidPrice1,
+        StreamingPriceField::AskPrice1,
+        StreamingPriceField::High,
+        StreamingPriceField::Low,
+        StreamingPriceField::MidOpen,
+        StreamingPriceField::Timestamp,
+        StreamingPriceField::DlgFlag,
     ]);
 
-    // Set up the market subscription (non-blocking)
+    // Set up the price subscription (non-blocking)
     info!(
-        "Setting up market data subscription for {} instruments...",
+        "Setting up price data subscription for {} instruments...",
         epics.len()
     );
-    let mut receiver = client.market_subscribe(epics.clone(), fields).await?;
+    let mut receiver = client.price_subscribe(epics.clone(), fields).await?;
 
     // Spawn a task to handle incoming market data updates
     tokio::spawn(async move {

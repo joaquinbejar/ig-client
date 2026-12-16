@@ -231,12 +231,12 @@ mod tests {
         let seen = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&seen);
         let listener = Listener::<TestData>::new(move |data| {
-            assert_eq!(data.item_name, "MARKET:IX.D.DAX.DAILY.IP");
+            assert_eq!(data.item_name, "PRICE:ACC:IX.D.DAX.DAILY.IP");
             counter.fetch_add(1, Ordering::SeqCst);
             Ok(())
         });
 
-        listener.on_item_update(&update("MARKET:IX.D.DAX.DAILY.IP"));
+        listener.on_item_update(&update("PRICE:ACC:IX.D.DAX.DAILY.IP"));
 
         assert_eq!(seen.load(Ordering::SeqCst), 1);
     }

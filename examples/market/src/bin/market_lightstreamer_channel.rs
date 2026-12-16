@@ -21,8 +21,8 @@ use tracing::{debug, error, info, warn};
 /// How many updates may queue before the forwarding callback starts dropping.
 const CHANNEL_BUFFER_SIZE: usize = 100;
 
-/// The market fields this example asks IG for.
-const MARKET_FIELDS: [&str; 6] = ["HIGH", "LOW", "BID", "OFFER", "STRIKE_PRICE", "ODDS"];
+/// The `PRICE` fields this example asks IG for.
+const PRICE_FIELDS: [&str; 5] = ["HIGH", "LOW", "BIDPRICE1", "ASKPRICE1", "DLG_FLAG"];
 
 /// Consumes the decoded updates. In a real application this is where they would
 /// be stored, forwarded or aggregated.
@@ -64,15 +64,16 @@ async fn main() -> Result<(), AppError> {
     let (ls_client, _session_events) = LsClient::connect(config).await?;
     info!("Connected to Lightstreamer");
 
-    let item = "MARKET:DO.D.OTCSILVER.51.IP";
-    info!("Subscribing to market: {}", item);
+    let item = format!("PRICE:{}:DO.D.OTCSILVER.51.IP", ws_info.account_id);
+    info!("Subscribing to PRICE item");
     let updates = ls_client
         .subscribe(
             Subscription::new(
                 SubscriptionMode::Merge,
                 ItemGroup::from_items([item])?,
-                FieldSchema::from_fields(MARKET_FIELDS)?,
+                FieldSchema::from_fields(PRICE_FIELDS)?,
             )
+            .with_data_adapter("Pricing")
             .with_snapshot(Snapshot::On),
         )
         .await?;
