@@ -415,3 +415,314 @@ async fn test_store_transactions_dedupes_on_raw_hash() {
         .execute(&pool)
         .await;
 }
+
+/// Regression for #132: storing a mixed EUR + GBP batch must succeed with
+/// `pnl_eur IS NULL` for GBP rows and persist native `amount` and `currency`.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL via DATABASE_URL"]
+async fn test_store_transactions_mixed_eur_and_gbp_batch() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let ref_eur = "TEST-PR153-EUR";
+    let ref_gbp = "TEST-PR153-GBP";
+
+    initialize_ig_options_table(&pool)
+        .await
+        .expect("ig_options initialization should succeed");
+    let _ = sqlx::query("DELETE FROM ig_options WHERE reference IN ($1, $2)")
+        .bind(ref_eur)
+        .bind(ref_gbp)
+        .execute(&pool)
+        .await;
+
+    let eur_tx = StoreTransaction {
+        transaction_type: "DEAL".to_string(),
+        amount: 25.5,
+        currency: "EUR".to_string(),
+        pnl_eur: Some(25.5),
+        reference: ref_eur.to_string(),
+        raw_json: r#"{"reference":"TEST-PR153-EUR","currency":"EUR","amount":25.5}"#.to_string(),
+        ..Default::default()
+    };
+    let gbp_tx = StoreTransaction {
+        transaction_type: "DEAL".to_string(),
+        amount: -14.25,
+        currency: "GBP".to_string(),
+        pnl_eur: None,
+        reference: ref_gbp.to_string(),
+        raw_json: r#"{"reference":"TEST-PR153-GBP","currency":"GBP","amount":-14.25}"#.to_string(),
+        ..Default::default()
+    };
+
+    let inserted = store_transactions(&pool, &[eur_tx, gbp_tx])
+        .await
+        .expect("mixed EUR + GBP batch must succeed");
+    assert_eq!(inserted, 2);
+
+    let gbp_row =
+        sqlx::query("SELECT amount, currency, pnl_eur FROM ig_options WHERE reference = $1")
+            .bind(ref_gbp)
+            .fetch_one(&pool)
+            .await
+            .expect("GBP row stored");
+    let amount: Option<f64> = gbp_row.get("amount");
+    let currency: Option<String> = gbp_row.get("currency");
+    let pnl_eur: Option<f64> = gbp_row.get("pnl_eur");
+    assert_eq!(amount, Some(-14.25));
+    assert_eq!(currency.as_deref(), Some("GBP"));
+    assert_eq!(pnl_eur, None);
+
+    let _ = sqlx::query("DELETE FROM ig_options WHERE reference IN ($1, $2)")
+        .bind(ref_eur)
+        .bind(ref_gbp)
+        .execute(&pool)
+        .await;
+}
+
+/// Regression for #129: storing the same node ID and EPIC under two exchanges
+/// (`IG_EU` and `IG_UK`) and refreshing each independently must keep both
+/// exchanges isolated without overwriting or duplicating rows.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL via DATABASE_URL"]
+async fn test_market_hierarchy_multi_exchange_isolation_and_refresh() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let ex_eu = "TEST_EXCHANGE_EU_129";
+    let ex_uk = "TEST_EXCHANGE_UK_129";
+
+    let svc_eu = MarketDatabaseService::new(pool.clone(), ex_eu.to_string());
+    let svc_uk = MarketDatabaseService::new(pool.clone(), ex_uk.to_string());
+    svc_eu.initialize_database().await.expect("init EU");
+    svc_uk.initialize_database().await.expect("init UK");
+
+    let make_hierarchy = |name_suffix: &str| {
+        vec![MarketNode {
+            id: "SHARED-NODE-129".to_string(),
+            name: format!("Indices {name_suffix}"),
+            children: vec![],
+            markets: vec![MarketData {
+                epic: "IX.D.SHARED.129.IP".to_string(),
+                instrument_name: format!("FTSE 100 {name_suffix}"),
+                instrument_type: InstrumentType::Indices,
+                expiry: "DFB".to_string(),
+                ..Default::default()
+            }],
+        }]
+    };
+
+    svc_eu
+        .store_market_hierarchy(&make_hierarchy("EU"))
+        .await
+        .expect("store EU");
+    svc_uk
+        .store_market_hierarchy(&make_hierarchy("UK"))
+        .await
+        .expect("store UK");
+
+    // Refresh both independently.
+    svc_eu
+        .store_market_hierarchy(&make_hierarchy("EU-v2"))
+        .await
+        .expect("refresh EU");
+    svc_uk
+        .store_market_hierarchy(&make_hierarchy("UK-v2"))
+        .await
+        .expect("refresh UK");
+
+    let stats_eu = svc_eu.get_statistics().await.expect("stats EU");
+    let stats_uk = svc_uk.get_statistics().await.expect("stats UK");
+    assert_eq!(stats_eu.node_count, 1);
+    assert_eq!(stats_eu.instrument_count, 1);
+    assert_eq!(stats_uk.node_count, 1);
+    assert_eq!(stats_uk.instrument_count, 1);
+
+    for ex in [ex_eu, ex_uk] {
+        let _ = sqlx::query("DELETE FROM market_instruments WHERE exchange = $1")
+            .bind(ex)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM market_hierarchy_nodes WHERE exchange = $1")
+            .bind(ex)
+            .execute(&pool)
+            .await;
+    }
+}
+
+/// Regression for #129: migrating a legacy single-column PK database where a
+/// shared node was moved to UK while a distinct EU instrument still references
+/// that node ID must repair the missing `(EU, node_id)` row instead of aborting.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL via DATABASE_URL"]
+async fn test_legacy_single_pk_migration_repairs_cross_exchange_orphan() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let schema = "test_legacy_migration_129";
+    sqlx::query("DROP SCHEMA IF EXISTS test_legacy_migration_129 CASCADE")
+        .execute(&pool)
+        .await
+        .expect("drop scratch schema");
+    sqlx::query("CREATE SCHEMA test_legacy_migration_129")
+        .execute(&pool)
+        .await
+        .expect("create scratch schema");
+
+    // Create a dedicated connection pinned to the scratch schema so we can
+    // construct the legacy 1-column PK schema safely without touching `public`.
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL set");
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let scoped_url = format!("{url}{sep}options=-csearch_path%3D{schema}");
+    let scoped_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&scoped_url)
+        .await
+        .expect("connect scoped pool");
+
+    sqlx::query(
+        r#"
+        CREATE TABLE market_hierarchy_nodes (
+            id VARCHAR(255) PRIMARY KEY,
+            name VARCHAR(500) NOT NULL,
+            parent_id VARCHAR(255) REFERENCES market_hierarchy_nodes(id),
+            level INTEGER NOT NULL DEFAULT 0,
+            path TEXT NOT NULL,
+            exchange VARCHAR(100) NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+        "#,
+    )
+    .execute(&scoped_pool)
+    .await
+    .expect("create legacy nodes table");
+    sqlx::query(
+        r#"
+        CREATE TABLE market_instruments (
+            epic VARCHAR(255) PRIMARY KEY,
+            instrument_name VARCHAR(500) NOT NULL,
+            instrument_type VARCHAR(100) NOT NULL,
+            expiry VARCHAR(100) NOT NULL,
+            high_limit_price DOUBLE PRECISION,
+            low_limit_price DOUBLE PRECISION,
+            market_status VARCHAR(50) NOT NULL,
+            net_change DOUBLE PRECISION,
+            percentage_change DOUBLE PRECISION,
+            update_time VARCHAR(50),
+            update_time_utc VARCHAR(50),
+            bid DOUBLE PRECISION,
+            offer DOUBLE PRECISION,
+            delay_time INTEGER DEFAULT 0,
+            streaming_prices_available BOOLEAN DEFAULT FALSE,
+            market_modes TEXT[],
+            scaling_factor INTEGER DEFAULT 1,
+            market_id VARCHAR(255),
+            node_id VARCHAR(255) REFERENCES market_hierarchy_nodes(id),
+            exchange VARCHAR(100) NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+        "#,
+    )
+    .execute(&scoped_pool)
+    .await
+    .expect("create legacy instruments table");
+
+    // Shared node overwritten to UK while EU instrument still points to it.
+    sqlx::query(
+        "INSERT INTO market_hierarchy_nodes (id, name, parent_id, level, path, exchange) \
+         VALUES ('NODE-1', 'Indices', NULL, 0, 'Indices', 'UK')",
+    )
+    .execute(&scoped_pool)
+    .await
+    .expect("seed shared node");
+    sqlx::query(
+        "INSERT INTO market_instruments (epic, instrument_name, instrument_type, expiry, market_status, node_id, exchange) \
+         VALUES ('EU.EPIC.1', 'EU Index', 'INDICES', 'DFB', 'TRADEABLE', 'NODE-1', 'EU'), \
+                ('UK.EPIC.1', 'UK Index', 'INDICES', 'DFB', 'TRADEABLE', 'NODE-1', 'UK')",
+    )
+    .execute(&scoped_pool)
+    .await
+    .expect("seed EU and UK instruments");
+
+    let svc = MarketDatabaseService::new(scoped_pool.clone(), "UK".to_string());
+    svc.initialize_database()
+        .await
+        .expect("legacy migration must repair cross-exchange reference and succeed");
+
+    let node_count: i64 = sqlx::query("SELECT COUNT(*) AS n FROM market_hierarchy_nodes")
+        .fetch_one(&scoped_pool)
+        .await
+        .expect("count nodes")
+        .get("n");
+    assert_eq!(
+        node_count, 2,
+        "migration must clone the missing (EU, NODE-1) node row"
+    );
+
+    drop(scoped_pool);
+    let _ = sqlx::query("DROP SCHEMA IF EXISTS test_legacy_migration_129 CASCADE")
+        .execute(&pool)
+        .await;
+}
+
+/// Regression for #141: batched `store_historical_prices` (>500 rows) with
+/// duplicates inside a batch and across batch boundaries must persist exact
+/// deduplicated rows and report accurate `StorageStats`.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL via DATABASE_URL"]
+async fn test_store_historical_prices_large_batch_with_intra_and_cross_batch_duplicates() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let epic = "TEST.PR153.BATCH.IP";
+    let resolution = "MINUTE";
+
+    initialize_historical_prices_table(&pool)
+        .await
+        .expect("init historical_prices");
+    delete_epic(&pool, epic).await;
+
+    // Build 1,100 unique timestamps (crossing the 500-row chunk boundary twice)
+    // plus 10 intra-batch duplicates and 10 cross-batch duplicates.
+    let base = chrono::NaiveDate::from_ymd_opt(2025, 1, 1)
+        .expect("valid date")
+        .and_hms_opt(0, 0, 0)
+        .expect("valid time");
+    let mut prices: Vec<HistoricalPrice> = (0..1_100i64)
+        .map(|i| {
+            let ts = (base + chrono::Duration::minutes(i))
+                .format("%Y/%m/%d %H:%M:%S")
+                .to_string();
+            sample_price(&ts)
+        })
+        .collect();
+    // Intra-batch duplicates (indices 0..10 duplicated into chunk 0)
+    for i in 0..10 {
+        prices.insert(50 + i, prices[i].clone());
+    }
+    // Cross-batch duplicates (indices 0..10 duplicated into chunk 2)
+    for i in 0..10 {
+        prices.push(prices[i].clone());
+    }
+
+    let stats = store_historical_prices(&pool, epic, resolution, &prices)
+        .await
+        .expect("batched store must succeed");
+    assert_eq!(
+        stats.inserted, 1_100,
+        "must insert exactly 1,100 unique rows"
+    );
+    assert_eq!(stats.skipped, 20, "must skip all 20 duplicates");
+
+    let count: i64 = sqlx::query("SELECT COUNT(*) AS n FROM historical_prices WHERE epic = $1")
+        .bind(epic)
+        .fetch_one(&pool)
+        .await
+        .expect("count rows")
+        .get("n");
+    assert_eq!(count, 1_100);
+
+    delete_epic(&pool, epic).await;
+}

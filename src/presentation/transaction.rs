@@ -76,9 +76,18 @@ pub fn parse_transaction_amount(raw: &str, reference: &str) -> Result<f64, AppEr
     }
 
     // Validate comma grouping when commas are present (must be thousands
-    // separators `###,###`, not European decimal commas like `12,50`).
+    // separators `###,###` in the integer part only, never commas after a
+    // decimal point such as European `€1.234,56` or `12,50`).
     if num_part.contains(',') {
-        let int_part = num_part.split('.').next().unwrap_or(num_part);
+        let (int_part, frac_part) = match num_part.split_once('.') {
+            Some((int_p, frac_p)) => (int_p, Some(frac_p)),
+            None => (num_part, None),
+        };
+        if frac_part.is_some_and(|f| f.contains(',') || f.contains('.')) {
+            return Err(AppError::InvalidInput(format!(
+                "transaction {reference}: ambiguous separators in profitAndLoss '{raw}'"
+            )));
+        }
         let groups: Vec<&str> = int_part.split(',').collect();
         let valid_groups = groups.first().is_some_and(|g| {
             !g.is_empty() && g.len() <= 3 && g.chars().all(|c| c.is_ascii_digit())

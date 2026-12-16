@@ -119,13 +119,56 @@ impl MarketDatabaseService {
 
                     ALTER TABLE market_hierarchy_nodes
                         ADD PRIMARY KEY (exchange, id);
+                    ALTER TABLE market_instruments
+                        ADD PRIMARY KEY (exchange, epic);
+
+                    -- Repair legacy cross-exchange references before adding
+                    -- composite foreign keys: a legacy upsert could have moved
+                    -- a shared node row to another exchange while instruments
+                    -- or child nodes on the original exchange still reference
+                    -- that node ID. Clone any missing ancestor chain per
+                    -- exchange so no existing rows are lost or fail FK checks.
+                    WITH RECURSIVE needed(exchange, id) AS (
+                        SELECT DISTINCT i.exchange, i.node_id
+                        FROM market_instruments i
+                        WHERE i.node_id IS NOT NULL
+                          AND NOT EXISTS (
+                              SELECT 1 FROM market_hierarchy_nodes n
+                              WHERE n.exchange = i.exchange AND n.id = i.node_id
+                          )
+                        UNION
+                        SELECT DISTINCT n.exchange, n.parent_id
+                        FROM market_hierarchy_nodes n
+                        WHERE n.parent_id IS NOT NULL
+                          AND NOT EXISTS (
+                              SELECT 1 FROM market_hierarchy_nodes p
+                              WHERE p.exchange = n.exchange AND p.id = n.parent_id
+                          )
+                        UNION
+                        SELECT nd.exchange, src.parent_id
+                        FROM needed nd
+                        JOIN market_hierarchy_nodes src ON src.id = nd.id
+                        WHERE src.parent_id IS NOT NULL
+                          AND NOT EXISTS (
+                              SELECT 1 FROM market_hierarchy_nodes p
+                              WHERE p.exchange = nd.exchange AND p.id = src.parent_id
+                          )
+                    )
+                    INSERT INTO market_hierarchy_nodes (
+                        id, name, parent_id, level, path, exchange, created_at, updated_at
+                    )
+                    SELECT DISTINCT ON (nd.exchange, nd.id)
+                        src.id, src.name, src.parent_id, src.level, src.path,
+                        nd.exchange, src.created_at, src.updated_at
+                    FROM needed nd
+                    JOIN market_hierarchy_nodes src ON src.id = nd.id
+                    ON CONFLICT (exchange, id) DO NOTHING;
+
                     ALTER TABLE market_hierarchy_nodes
                         ADD CONSTRAINT market_hierarchy_nodes_exchange_parent_id_fkey
                         FOREIGN KEY (exchange, parent_id)
                         REFERENCES market_hierarchy_nodes(exchange, id);
 
-                    ALTER TABLE market_instruments
-                        ADD PRIMARY KEY (exchange, epic);
                     ALTER TABLE market_instruments
                         ADD CONSTRAINT market_instruments_exchange_node_id_fkey
                         FOREIGN KEY (exchange, node_id)

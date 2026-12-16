@@ -35,7 +35,9 @@ pub async fn initialize_ig_options_table(pool: &PgPool) -> Result<(), AppError> 
             option_type TEXT,
             expiry DATE,
             transaction_type TEXT NOT NULL,
-            pnl_eur DOUBLE PRECISION NOT NULL,
+            amount DOUBLE PRECISION,
+            currency TEXT,
+            pnl_eur DOUBLE PRECISION,
             is_fee BOOLEAN NOT NULL,
             raw TEXT NOT NULL,
             raw_hash TEXT NOT NULL UNIQUE,
@@ -45,6 +47,18 @@ pub async fn initialize_ig_options_table(pool: &PgPool) -> Result<(), AppError> 
     )
     .execute(pool)
     .await?;
+
+    // Idempotent migration for existing `ig_options` tables where `pnl_eur`
+    // was `NOT NULL` and `amount`/`currency` did not exist yet.
+    sqlx::query("ALTER TABLE ig_options ALTER COLUMN pnl_eur DROP NOT NULL")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE ig_options ADD COLUMN IF NOT EXISTS amount DOUBLE PRECISION")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE ig_options ADD COLUMN IF NOT EXISTS currency TEXT")
+        .execute(pool)
+        .await?;
 
     sqlx::query("CREATE INDEX IF NOT EXISTS idx_ig_options_reference ON ig_options(reference)")
         .execute(pool)
@@ -78,7 +92,7 @@ pub async fn store_transactions(
 
     for t in txs {
         // `raw_hash` is derived from the raw JSON via Postgres' built-in
-        // `md5()` on the bound `$10` value (no string interpolation), giving a
+        // `md5()` on the bound `$12` value (no string interpolation), giving a
         // deterministic dedup key without an extra dependency.
         let result = tx
             .execute(
@@ -86,10 +100,10 @@ pub async fn store_transactions(
                     r#"
                     INSERT INTO ig_options (
                         reference, deal_date, underlying, strike,
-                        option_type, expiry, transaction_type, pnl_eur, is_fee, raw,
-                        raw_hash
+                        option_type, expiry, transaction_type, amount, currency,
+                        pnl_eur, is_fee, raw, raw_hash
                     )
-                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10, md5($10))
+                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12, md5($12))
                     ON CONFLICT (raw_hash) DO NOTHING
                     "#,
                 )
@@ -100,6 +114,8 @@ pub async fn store_transactions(
                 .bind(&t.option_type)
                 .bind(t.expiry)
                 .bind(&t.transaction_type)
+                .bind(t.amount)
+                .bind(&t.currency)
                 .bind(t.pnl_eur)
                 .bind(t.is_fee)
                 .bind(&t.raw_json),

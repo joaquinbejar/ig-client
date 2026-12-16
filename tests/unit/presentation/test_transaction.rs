@@ -148,7 +148,17 @@ fn test_store_transaction_with_fee_classification_and_commas() {
 
 #[test]
 fn test_store_transaction_rejects_invalid_amounts_and_dates() {
-    for bad in ["", "   ", "abc", "£", "--12.50", "12,50", "NaN", "inf"] {
+    for bad in [
+        "",
+        "   ",
+        "abc",
+        "£",
+        "--12.50",
+        "12,50",
+        "€1.234,56",
+        "NaN",
+        "inf",
+    ] {
         assert!(
             matches!(
                 parse_transaction_amount(bad, "REF"),
