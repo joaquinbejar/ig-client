@@ -379,7 +379,8 @@
 //! - `get_recent_prices(params)`
 //! - `get_market_navigation()` / `get_market_navigation_node(node_id)`
 //! - `get_all_markets()` / `get_vec_db_entries()`
-//! - `get_categories()` / `get_category_instruments(category_id, page, size)`
+//! - `get_categories()` / `get_category_instruments(category_id, page, size)` /
+//!   `get_category_instruments_filtered(category_id, &query)`
 //!
 //! ### Catalog enumeration and expiry (0.17.0)
 //!

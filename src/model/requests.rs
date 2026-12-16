@@ -94,6 +94,71 @@ impl Display for RecentPricesRequest<'_> {
     }
 }
 
+/// Query parameters for `GET /categories/{categoryId}/instruments` (API v1).
+#[derive(DebugPretty, DisplaySimple, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CategoryInstrumentsQuery {
+    /// Zero-based page number (IG default: `0`).
+    #[serde(
+        rename = "pageNumber",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub page_number: Option<u32>,
+    /// Number of instruments per page (`1..=1000`, IG default: `150`).
+    #[serde(rename = "pageSize", default, skip_serializing_if = "Option::is_none")]
+    pub page_size: Option<u32>,
+    /// Underlying reference EPIC for IG UK `OPTIONS` drill-down queries.
+    #[serde(
+        rename = "referenceEpic",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reference_epic: Option<String>,
+    /// Maturity class filter for IG UK `OPTIONS` drill-down (e.g. `DAILY`, `WEEKLY`, `MONTHLY`).
+    #[serde(
+        rename = "maturityType",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub maturity_type: Option<String>,
+}
+
+impl CategoryInstrumentsQuery {
+    /// Creates an empty query using IG's server-side defaults.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the zero-based page number.
+    #[must_use]
+    pub fn with_page_number(mut self, page_number: u32) -> Self {
+        self.page_number = Some(page_number);
+        self
+    }
+
+    /// Sets the page size (`1..=1000`).
+    #[must_use]
+    pub fn with_page_size(mut self, page_size: u32) -> Self {
+        self.page_size = Some(page_size);
+        self
+    }
+
+    /// Sets the underlying `referenceEpic` filter (used by IG UK `OPTIONS` drill-down).
+    #[must_use]
+    pub fn with_reference_epic(mut self, reference_epic: impl Into<String>) -> Self {
+        self.reference_epic = Some(reference_epic.into());
+        self
+    }
+
+    /// Sets the `maturityType` filter (e.g. `DAILY`, `WEEKLY`, `MONTHLY`).
+    #[must_use]
+    pub fn with_maturity_type(mut self, maturity_type: impl Into<String>) -> Self {
+        self.maturity_type = Some(maturity_type.into());
+        self
+    }
+}
+
 impl Debug for RecentPricesRequest<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let json =

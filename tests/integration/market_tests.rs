@@ -349,3 +349,94 @@ fn test_get_market_navigation_node() {
         }
     });
 }
+
+#[test]
+#[ignore]
+fn test_categories_options_eu_and_uk() {
+    use ig_client::model::requests::CategoryInstrumentsQuery;
+
+    setup_logger();
+    let client = common::create_test_client();
+    let rt = Runtime::new().expect("Failed to create runtime");
+
+    rt.block_on(async {
+        let categories = client
+            .get_categories()
+            .await
+            .expect("Failed to get categories");
+        assert!(
+            !categories.categories.is_empty(),
+            "account should expose at least one category"
+        );
+        info!(
+            count = categories.categories.len(),
+            "fetched account categories"
+        );
+
+        let options_cat = categories
+            .categories
+            .iter()
+            .find(|c| c.code == "OPTIONS" || c.code == "VANILLA_OPTIONS")
+            .expect("expected OPTIONS or VANILLA_OPTIONS category");
+
+        let page0 = client
+            .get_category_instruments(&options_cat.code, Some(0), Some(500))
+            .await
+            .expect("Failed to fetch options category page 0");
+        assert!(
+            !page0.instruments.is_empty(),
+            "options category page 0 should not be empty"
+        );
+        let meta = page0.metadata.as_ref().expect("metadata should be present");
+        assert_eq!(meta.page_number, 0);
+        assert!(
+            meta.total_pages.is_some_and(|p| p >= 1),
+            "expected positive totalPages"
+        );
+        info!(
+            category = %options_cat.code,
+            count = page0.instruments.len(),
+            total_pages = ?meta.total_pages,
+            total_results = ?meta.total_results,
+            "fetched options page 0"
+        );
+
+        // If this account uses IG UK two-level OPTIONS summaries
+        // (`referenceEpic == epic`), verify filtered drill-down returns actual
+        // option contracts with `strikeLevel` and `optionType`.
+        if let Some(summary) = page0
+            .instruments
+            .iter()
+            .find(|inst| inst.reference_epic.as_deref() == Some(inst.epic.as_str()))
+        {
+            let mut query = CategoryInstrumentsQuery::new()
+                .with_page_number(0)
+                .with_page_size(1000)
+                .with_reference_epic(summary.epic.clone());
+            if let Some(maturity) = summary.maturity_type.as_deref() {
+                query = query.with_maturity_type(maturity);
+            }
+            let drill = client
+                .get_category_instruments_filtered(&options_cat.code, &query)
+                .await
+                .expect("Failed to fetch filtered options drill-down");
+            assert!(
+                !drill.instruments.is_empty(),
+                "options drill-down should return contracts"
+            );
+            let first = &drill.instruments[0];
+            assert_ne!(first.epic, summary.epic);
+            assert!(first.strike_level.is_some(), "expected strikeLevel");
+            assert!(first.option_type.is_some(), "expected optionType");
+            info!(
+                reference_epic = %summary.epic,
+                maturity = ?summary.maturity_type,
+                contracts = drill.instruments.len(),
+                first_epic = %first.epic,
+                strike = ?first.strike_level,
+                option_type = ?first.option_type,
+                "verified IG UK two-level options drill-down"
+            );
+        }
+    });
+}

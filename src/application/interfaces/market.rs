@@ -1,5 +1,5 @@
 use crate::error::AppError;
-use crate::model::requests::RecentPricesRequest;
+use crate::model::requests::{CategoryInstrumentsQuery, RecentPricesRequest};
 use crate::model::responses::{
     CategoriesResponse, CategoryInstrumentsResponse, DBEntryResponse, HistoricalPricesResponse,
     MarketNavigationResponse, MarketSearchResponse, MultipleMarketDetailsResponse,
@@ -121,15 +121,22 @@ pub trait MarketService: Send + Sync {
     ///
     /// Pages are zero-based and request 500 instruments. The client validates
     /// the response page number and a positive, stable effective page size.
-    /// IG documents no total or next-page marker, so this client continues
-    /// after short pages until a validated empty page. This termination rule
-    /// is a client interpretation of the documented pagination fields.
+    /// When IG includes `metadata.totalPages`, traversal stops once the last
+    /// page has been fetched so out-of-range page requests are not sent (IG UK
+    /// returns HTTP 500 for out-of-range `OPTIONS` pages). When `totalPages` is
+    /// absent, traversal continues until a validated empty page.
+    ///
+    /// When a category returns two-level underlying summaries (IG UK `OPTIONS`,
+    /// where `referenceEpic == epic`), each unique `(referenceEpic, maturityType)`
+    /// pair is expanded via `GET /categories/{categoryId}/instruments` with
+    /// `referenceEpic` (and `maturityType` when present) so callers receive the
+    /// actual option contracts.
     ///
     /// # Errors
     /// Returns [`AppError::CatalogRequest`] with its original typed source if
     /// any category request fails. Returns [`AppError::CatalogPagination`] for
     /// inconsistent metadata, repeated nonempty pages, missing identifiers, or
-    /// 1,000 page requests in a category without an empty terminal page.
+    /// 1,000 page requests in a category without reaching the end.
     /// An incomplete enumeration never returns `Ok`.
     async fn get_all_markets(&self) -> Result<Vec<MarketData>, AppError>;
 
@@ -178,5 +185,26 @@ pub trait MarketService: Send + Sync {
         category_id: &str,
         page_number: Option<u32>,
         page_size: Option<u32>,
+    ) -> Result<CategoryInstrumentsResponse, AppError>;
+
+    /// Gets one page of instruments for a specific category with optional filters.
+    ///
+    /// Supports pagination (`pageNumber`, `pageSize`) as well as IG UK `OPTIONS`
+    /// drill-down filters (`referenceEpic`, `maturityType`).
+    ///
+    /// # Arguments
+    /// * `category_id` - The identifier of the category
+    /// * `query` - Pagination and filter parameters
+    ///
+    /// # Returns
+    /// * `Result<CategoryInstrumentsResponse, AppError>` - List of instruments in the category
+    ///
+    /// # Errors
+    /// Returns [`AppError::InvalidInput`] for a `page_size` outside `1..=1000`,
+    /// or an error if the HTTP request or response decoding fails.
+    async fn get_category_instruments_filtered(
+        &self,
+        category_id: &str,
+        query: &CategoryInstrumentsQuery,
     ) -> Result<CategoryInstrumentsResponse, AppError>;
 }

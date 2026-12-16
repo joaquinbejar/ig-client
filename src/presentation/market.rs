@@ -754,17 +754,45 @@ pub struct CategoryInstrument {
         skip_serializing_if = "Option::is_none"
     )]
     pub maturity_type: Option<String>,
+    /// Option strike level, when the listing is an option contract (IG UK `OPTIONS` drill-down)
+    #[serde(
+        rename = "strikeLevel",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub strike_level: Option<f64>,
+    /// Option side (`CALL` or `PUT`), when the listing is an option contract (IG UK `OPTIONS` drill-down)
+    #[serde(
+        rename = "optionType",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub option_type: Option<String>,
 }
 
 /// Paging metadata for category instruments response
 #[derive(DebugPretty, DisplaySimple, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct CategoryInstrumentsMetadata {
-    /// Current page number
+    /// Current page number (zero-based)
     #[serde(rename = "pageNumber")]
     pub page_number: i64,
     /// Number of items per page
     #[serde(rename = "pageSize")]
     pub page_size: i64,
+    /// Total number of pages available, when reported by IG
+    #[serde(
+        rename = "totalPages",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub total_pages: Option<i64>,
+    /// Total number of matching instruments across all pages, when reported by IG
+    #[serde(
+        rename = "totalResults",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub total_results: Option<i64>,
 }
 
 /// Fields containing market price and status information
@@ -953,6 +981,27 @@ mod tests {
         assert_eq!(re, meta);
         assert!(serialized.contains("\"pageNumber\":2"));
         assert!(serialized.contains("\"pageSize\":1000"));
+        assert!(meta.total_pages.is_none());
+        assert!(meta.total_results.is_none());
+    }
+
+    #[test]
+    fn test_category_instruments_metadata_with_totals_deserialize_and_roundtrip() {
+        let json = r#"{"pageNumber":0,"pageSize":150,"totalPages":4,"totalResults":520}"#;
+
+        let meta: CategoryInstrumentsMetadata =
+            serde_json::from_str(json).expect("deserialize failed");
+        assert_eq!(meta.page_number, 0);
+        assert_eq!(meta.page_size, 150);
+        assert_eq!(meta.total_pages, Some(4));
+        assert_eq!(meta.total_results, Some(520));
+
+        let serialized = serde_json::to_string(&meta).expect("serialize failed");
+        let re: CategoryInstrumentsMetadata =
+            serde_json::from_str(&serialized).expect("re-deserialize failed");
+        assert_eq!(re, meta);
+        assert!(serialized.contains("\"totalPages\":4"));
+        assert!(serialized.contains("\"totalResults\":520"));
     }
 
     #[test]
@@ -1116,10 +1165,63 @@ mod tests {
         assert_eq!(inst.reference_epic.as_deref(), Some("IX.D.NASDAQ.IFD.IP"));
         assert_eq!(inst.maturity_type.as_deref(), Some("DAILY"));
         assert_eq!(inst.popularity, Some(2975842491795626599));
+        assert_eq!(inst.strike_level, None);
+        assert_eq!(inst.option_type, None);
+        let meta = page.metadata.as_ref().expect("metadata present");
+        assert_eq!(meta.total_pages, Some(2));
+        assert_eq!(meta.total_results, Some(240));
         let market = MarketData::from(inst.clone());
         assert_eq!(market.instrument_type, InstrumentType::Unknown);
         assert_eq!(market.market_status, "UNKNOWN");
         assert_eq!(market.otc_tradeable, None);
+    }
+
+    #[test]
+    fn test_category_instrument_deserialization_uk_options_contract_roundtrip() {
+        // Shape returned by IG UK GET /categories/OPTIONS/instruments with
+        // `referenceEpic` and `maturityType`: option contracts carry
+        // `strikeLevel` and `optionType` and omit `instrumentName` / `expiry`.
+        let json = r#"{
+            "epic": "OP.D.STXE4.3500P.IP",
+            "marketStatus": "EDITS_ONLY",
+            "delayTime": 0,
+            "bid": 4.9,
+            "offer": 7.1,
+            "high": 7.7,
+            "low": 4.4,
+            "netChange": 6028.5,
+            "percentageChange": 0.49,
+            "updateTime": "19:19:16",
+            "scalingFactor": 1,
+            "expiryTimestamp": 1805454000000,
+            "strikeLevel": 3500.0,
+            "optionType": "PUT"
+        }"#;
+
+        let inst: CategoryInstrument = serde_json::from_str(json).expect("deserialize failed");
+        assert_eq!(inst.epic, "OP.D.STXE4.3500P.IP");
+        assert_eq!(inst.instrument_name, "");
+        assert_eq!(inst.expiry, "");
+        assert_eq!(inst.market_status, Some(CategoryMarketStatus::EditsOnly));
+        assert_eq!(inst.delay_time, Some(0));
+        assert_eq!(inst.bid, Some(4.9));
+        assert_eq!(inst.offer, Some(7.1));
+        assert_eq!(inst.high, Some(7.7));
+        assert_eq!(inst.low, Some(4.4));
+        assert_eq!(inst.net_change, Some(6028.5));
+        assert_eq!(inst.percentage_change, Some(0.49));
+        assert_eq!(inst.update_time.as_deref(), Some("19:19:16"));
+        assert_eq!(inst.scaling_factor, Some(1));
+        assert_eq!(inst.expiry_timestamp, Some(1805454000000));
+        assert_eq!(inst.strike_level, Some(3500.0));
+        assert_eq!(inst.option_type.as_deref(), Some("PUT"));
+
+        let serialized = serde_json::to_string(&inst).expect("serialize failed");
+        let reparsed: CategoryInstrument =
+            serde_json::from_str(&serialized).expect("re-deserialize failed");
+        assert_eq!(reparsed, inst);
+        assert!(serialized.contains("\"strikeLevel\":3500.0"));
+        assert!(serialized.contains("\"optionType\":\"PUT\""));
     }
 
     #[test]
