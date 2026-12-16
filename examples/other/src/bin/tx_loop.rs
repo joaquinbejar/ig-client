@@ -115,7 +115,7 @@ async fn main() -> Result<(), ig_client::error::AppError> {
 
                 // Convert and store transactions
                 if !all_transactions.is_empty() {
-                    let tx_list = TransactionList::from(&all_transactions);
+                    let tx_list = TransactionList::try_from(&all_transactions)?;
                     let tx_ref = tx_list.as_ref();
 
                     match store_transactions(&pool, tx_ref).await {

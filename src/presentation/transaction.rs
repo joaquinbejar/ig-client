@@ -1,3 +1,4 @@
+use crate::error::AppError;
 use crate::presentation::account::AccountTransaction;
 use crate::utils::parsing::{ParsedOptionInfo, parse_instrument_name};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, Utc, Weekday};
@@ -8,12 +9,109 @@ use std::str::FromStr;
 /// Absolute P&L magnitude, in EUR, below which a `WITH` (withdrawal / adjustment)
 /// transaction is classified as a fee rather than a realised trade result.
 ///
-/// IG reports commissions, overnight funding and similar small charges as `WITH`
-/// transactions carrying a P&L close to zero, whereas a genuine cash movement of
-/// that type has a larger magnitude. Any `WITH` transaction whose absolute
-/// `pnl_eur` is strictly below this threshold is treated as a fee. Denominated in
-/// EUR because `pnl_eur` is normalised to EUR upstream.
+/// Restricted to EUR-denominated transactions (where `pnl_eur` is `Some`).
 const FEE_THRESHOLD_EUR: f64 = 1.0;
+
+/// Parses an IG `profitAndLoss` string (e.g. `"E12.50"`, `"-£500.00"`,
+/// `"£-500.00"`, `"1,234.56"`, `"-$42.10"`) into a finite `f64`.
+///
+/// Recognises leading/trailing signs around common IG currency symbols (`E`,
+/// `€`, `£`, `$`, `A$`, `C$`, `S$`) and removes thousands commas. Rejects
+/// empty, malformed, ambiguous, or non-finite values instead of silently
+/// defaulting to `0.0`.
+///
+/// # Errors
+/// Returns [`AppError::InvalidInput`] naming `reference` and the invalid value.
+pub fn parse_transaction_amount(raw: &str, reference: &str) -> Result<f64, AppError> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(AppError::InvalidInput(format!(
+            "transaction {reference}: empty profitAndLoss amount"
+        )));
+    }
+
+    let (neg_before, rest) = if let Some(stripped) = s.strip_prefix('-') {
+        (true, stripped.trim_start())
+    } else if let Some(stripped) = s.strip_prefix('+') {
+        (false, stripped.trim_start())
+    } else {
+        (false, s)
+    };
+
+    // Strip recognised IG currency prefix markers (ordered longest-first).
+    let rest = rest
+        .strip_prefix("A$")
+        .or_else(|| rest.strip_prefix("C$"))
+        .or_else(|| rest.strip_prefix("S$"))
+        .or_else(|| rest.strip_prefix("US$"))
+        .or_else(|| rest.strip_prefix('€'))
+        .or_else(|| rest.strip_prefix('£'))
+        .or_else(|| rest.strip_prefix('$'))
+        .or_else(|| rest.strip_prefix('E'))
+        .unwrap_or(rest)
+        .trim_start();
+
+    let (neg_after, num_part) = if let Some(stripped) = rest.strip_prefix('-') {
+        if neg_before {
+            return Err(AppError::InvalidInput(format!(
+                "transaction {reference}: duplicate sign in profitAndLoss '{raw}'"
+            )));
+        }
+        (true, stripped.trim_start())
+    } else if let Some(stripped) = rest.strip_prefix('+') {
+        if neg_before {
+            return Err(AppError::InvalidInput(format!(
+                "transaction {reference}: conflicting signs in profitAndLoss '{raw}'"
+            )));
+        }
+        (false, stripped.trim_start())
+    } else {
+        (false, rest)
+    };
+
+    if num_part.is_empty() {
+        return Err(AppError::InvalidInput(format!(
+            "transaction {reference}: missing digits in profitAndLoss '{raw}'"
+        )));
+    }
+
+    // Validate comma grouping when commas are present (must be thousands
+    // separators `###,###`, not European decimal commas like `12,50`).
+    if num_part.contains(',') {
+        let int_part = num_part.split('.').next().unwrap_or(num_part);
+        let groups: Vec<&str> = int_part.split(',').collect();
+        let valid_groups = groups.first().is_some_and(|g| {
+            !g.is_empty() && g.len() <= 3 && g.chars().all(|c| c.is_ascii_digit())
+        }) && groups
+            .iter()
+            .skip(1)
+            .all(|g| g.len() == 3 && g.chars().all(|c| c.is_ascii_digit()));
+        if !valid_groups {
+            return Err(AppError::InvalidInput(format!(
+                "transaction {reference}: ambiguous separators in profitAndLoss '{raw}'"
+            )));
+        }
+    }
+
+    let cleaned = num_part.replace(',', "");
+    let magnitude = cleaned.parse::<f64>().map_err(|_| {
+        AppError::InvalidInput(format!(
+            "transaction {reference}: invalid profitAndLoss '{raw}'"
+        ))
+    })?;
+    if !magnitude.is_finite() {
+        return Err(AppError::InvalidInput(format!(
+            "transaction {reference}: non-finite profitAndLoss '{raw}'"
+        )));
+    }
+
+    let signed = if neg_before || neg_after {
+        -magnitude
+    } else {
+        magnitude
+    };
+    Ok(signed)
+}
 
 /// Represents a processed transaction from IG Markets with parsed fields
 #[derive(DebugPretty, DisplaySimple, Serialize, Deserialize, PartialEq, Clone, Default)]
@@ -30,8 +128,13 @@ pub struct StoreTransaction {
     pub expiry: Option<NaiveDate>,
     /// Type of transaction (e.g., "DEAL", "WITH")
     pub transaction_type: String,
-    /// Profit and loss in EUR
-    pub pnl_eur: f64,
+    /// Native signed profit and loss amount in [`Self::currency`]
+    pub amount: f64,
+    /// ISO currency code reported by IG (e.g., `"EUR"`, `"GBP"`)
+    pub currency: String,
+    /// Profit and loss in EUR; `Some(amount)` only when [`Self::currency`] is `"EUR"`
+    /// (or populated via an explicit caller conversion), never a raw non-EUR value.
+    pub pnl_eur: Option<f64>,
     /// Unique reference for the transaction
     pub reference: String,
     /// Whether this transaction is a fee
@@ -40,8 +143,18 @@ pub struct StoreTransaction {
     pub raw_json: String,
 }
 
-impl From<AccountTransaction> for StoreTransaction {
-    fn from(raw: AccountTransaction) -> Self {
+impl TryFrom<AccountTransaction> for StoreTransaction {
+    type Error = AppError;
+
+    fn try_from(raw: AccountTransaction) -> Result<Self, Self::Error> {
+        Self::try_from(&raw)
+    }
+}
+
+impl TryFrom<&AccountTransaction> for StoreTransaction {
+    type Error = AppError;
+
+    fn try_from(raw: &AccountTransaction) -> Result<Self, Self::Error> {
         fn parse_period(period: &str) -> Option<NaiveDate> {
             // For format "DD-MON-YY"
             if let Some((day_str, rest)) = period.split_once('-')
@@ -95,6 +208,33 @@ impl From<AccountTransaction> for StoreTransaction {
             None
         }
 
+        let deal_date = NaiveDateTime::parse_from_str(&raw.date_utc, "%Y-%m-%dT%H:%M:%S")
+            .map(|naive| naive.and_utc())
+            .or_else(|_| {
+                DateTime::parse_from_rfc3339(&raw.date_utc).map(|dt| dt.with_timezone(&Utc))
+            })
+            .map_err(|_| {
+                AppError::InvalidInput(format!(
+                    "transaction {}: invalid dateUtc '{}'",
+                    raw.reference, raw.date_utc
+                ))
+            })?;
+
+        let amount = parse_transaction_amount(&raw.profit_and_loss, &raw.reference)?;
+        let currency = raw.currency.trim().to_ascii_uppercase();
+        if currency.is_empty() {
+            return Err(AppError::InvalidInput(format!(
+                "transaction {}: empty currency",
+                raw.reference
+            )));
+        }
+
+        let pnl_eur = if currency == "EUR" {
+            Some(amount)
+        } else {
+            None
+        };
+
         let instrument_info: ParsedOptionInfo = parse_instrument_name(&raw.instrument_name);
         let underlying = Some(instrument_info.asset_name);
         let strike = match instrument_info {
@@ -104,41 +244,25 @@ impl From<AccountTransaction> for StoreTransaction {
             _ => None,
         };
         let option_type = instrument_info.option_type;
-        let deal_date = NaiveDateTime::parse_from_str(&raw.date_utc, "%Y-%m-%dT%H:%M:%S")
-            .map(|naive| naive.and_utc())
-            .unwrap_or_else(|_| Utc::now());
-        // An unparseable P&L string falls back to 0.0; combined with the fee
-        // classification below, a `WITH` transaction whose amount cannot be parsed
-        // is therefore treated as a fee (0.0 is below `FEE_THRESHOLD_EUR`).
-        let pnl_eur = raw
-            .profit_and_loss
-            .trim_start_matches('E')
-            .replace(',', "") // Remove comma separators for thousands
-            .parse::<f64>()
-            .unwrap_or(0.0);
-
         let expiry = parse_period(&raw.period);
 
-        let is_fee = raw.transaction_type == "WITH" && pnl_eur.abs() < FEE_THRESHOLD_EUR;
+        let is_fee = raw.transaction_type == "WITH"
+            && pnl_eur.is_some_and(|eur| eur.abs() < FEE_THRESHOLD_EUR);
 
-        StoreTransaction {
+        Ok(StoreTransaction {
             deal_date,
             underlying,
             strike,
             option_type,
             expiry,
             transaction_type: raw.transaction_type.clone(),
+            amount,
+            currency,
             pnl_eur,
             reference: raw.reference.clone(),
             is_fee,
             raw_json: raw.to_string(),
-        }
-    }
-}
-
-impl From<&AccountTransaction> for StoreTransaction {
-    fn from(raw: &AccountTransaction) -> Self {
-        StoreTransaction::from(raw.clone())
+        })
     }
 }
 
@@ -148,18 +272,40 @@ impl From<&AccountTransaction> for StoreTransaction {
 /// and provides convenient methods for accessing and converting transaction data.
 pub struct TransactionList(pub Vec<StoreTransaction>);
 
+impl TransactionList {
+    /// Converts a slice of [`AccountTransaction`] rows into a [`TransactionList`],
+    /// returning an error if any transaction has an invalid date, currency, or
+    /// amount.
+    ///
+    /// # Errors
+    /// Returns [`AppError::InvalidInput`] on the first invalid transaction.
+    pub fn try_from_vec(raws: &[AccountTransaction]) -> Result<Self, AppError> {
+        let mut out = Vec::with_capacity(raws.len());
+        for raw in raws {
+            out.push(StoreTransaction::try_from(raw)?);
+        }
+        Ok(Self(out))
+    }
+}
+
 impl AsRef<[StoreTransaction]> for TransactionList {
     fn as_ref(&self) -> &[StoreTransaction] {
         &self.0[..]
     }
 }
 
-impl From<&Vec<AccountTransaction>> for TransactionList {
-    fn from(raw: &Vec<AccountTransaction>) -> Self {
-        TransactionList(
-            raw.iter() // Use iter() instead of into_iter() for references
-                .map(StoreTransaction::from) // This assumes there is an impl From<&AccountTransaction> for StoreTransaction
-                .collect(),
-        )
+impl TryFrom<&Vec<AccountTransaction>> for TransactionList {
+    type Error = AppError;
+
+    fn try_from(raw: &Vec<AccountTransaction>) -> Result<Self, Self::Error> {
+        Self::try_from_vec(raw)
+    }
+}
+
+impl TryFrom<&[AccountTransaction]> for TransactionList {
+    type Error = AppError;
+
+    fn try_from(raw: &[AccountTransaction]) -> Result<Self, Self::Error> {
+        Self::try_from_vec(raw)
     }
 }

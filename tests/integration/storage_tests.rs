@@ -389,7 +389,9 @@ async fn test_store_transactions_dedupes_on_raw_hash() {
 
     let tx = StoreTransaction {
         transaction_type: "DEAL".to_string(),
-        pnl_eur: 12.5,
+        amount: 12.5,
+        currency: "EUR".to_string(),
+        pnl_eur: Some(12.5),
         reference: reference.to_string(),
         raw_json: r#"{"reference":"TEST-ISSUE41-DEDUP","amount":12.5}"#.to_string(),
         ..Default::default()

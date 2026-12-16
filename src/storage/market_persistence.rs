@@ -1,6 +1,105 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
+use tracing::{debug, warn};
+
+/// Parses a market's update timestamp into UTC without inventing an offset for
+/// naive local times.
+///
+/// Order of preference:
+/// 1. `update_time_utc` (explicit UTC field from IG): accepts RFC 3339 or naive
+///    ISO date-times (`YYYY-MM-DDTHH:MM:SS[.fff]` / `YYYY/MM/DD HH:MM:SS`) as
+///    UTC. Time-only strings (`HH:MM:SS`) without a date return `None`.
+/// 2. `update_time` (account-local field): accepted **only** when it carries an
+///    explicit timezone offset (RFC 3339) or is an epoch-millisecond integer.
+///    Naive local timestamps without an offset return `None`.
+#[must_use]
+pub fn parse_market_update_time_utc(
+    epic: &str,
+    update_time_utc: Option<&str>,
+    update_time: Option<&str>,
+) -> Option<DateTime<Utc>> {
+    if let Some(raw_utc) = update_time_utc.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(parsed) = parse_explicit_utc_str(raw_utc) {
+            return Some(parsed);
+        }
+        if is_time_only(raw_utc) {
+            debug!(
+                epic,
+                field = "updateTimeUTC",
+                value = raw_utc,
+                "time-only updateTimeUTC lacks date; storing NULL"
+            );
+        } else {
+            warn!(
+                epic,
+                field = "updateTimeUTC",
+                value = raw_utc,
+                "malformed updateTimeUTC; ignoring"
+            );
+        }
+    }
+
+    if let Some(raw_local) = update_time.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(parsed) = DateTime::parse_from_rfc3339(raw_local) {
+            return Some(parsed.with_timezone(&Utc));
+        }
+        if let Ok(ms) = raw_local.parse::<i64>() {
+            return DateTime::from_timestamp_millis(ms);
+        }
+        if !is_time_only(raw_local) && !is_naive_datetime(raw_local) {
+            warn!(
+                epic,
+                field = "updateTime",
+                value = raw_local,
+                "malformed updateTime; storing NULL"
+            );
+        }
+    }
+
+    None
+}
+
+fn parse_explicit_utc_str(s: &str) -> Option<DateTime<Utc>> {
+    if let Ok(parsed) = DateTime::parse_from_rfc3339(s) {
+        return Some(parsed.with_timezone(&Utc));
+    }
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y/%m/%d %H:%M:%S",
+    ] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(s, fmt) {
+            return Some(naive.and_utc());
+        }
+    }
+    if let Ok(ms) = s.parse::<i64>() {
+        return DateTime::from_timestamp_millis(ms);
+    }
+    None
+}
+
+fn is_time_only(s: &str) -> bool {
+    chrono::NaiveTime::parse_from_str(s, "%H:%M:%S").is_ok()
+        || chrono::NaiveTime::parse_from_str(s, "%H:%M:%S%.f").is_ok()
+}
+
+fn is_naive_datetime(s: &str) -> bool {
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y/%m/%d %H:%M:%S",
+    ] {
+        if NaiveDateTime::parse_from_str(s, fmt).is_ok() {
+            return true;
+        }
+    }
+    false
+}
 
 /// Represents a market hierarchy node in the database
 /// This structure is optimized for PostgreSQL storage with proper indexing
@@ -160,12 +259,13 @@ impl MarketInstrument {
         }
     }
 
-    /// Parses the update_time_utc from a string if available
+    /// Parses `update_time_utc` from `self.update_time` when not already set.
+    ///
+    /// Never assumes a naive local timestamp without an offset is UTC.
     pub fn parse_update_time_utc(&mut self) {
-        if let Some(ref time_str) = self.update_time
-            && let Ok(parsed_time) = DateTime::parse_from_rfc3339(time_str)
-        {
-            self.update_time_utc = Some(parsed_time.with_timezone(&Utc));
+        if self.update_time_utc.is_none() {
+            self.update_time_utc =
+                parse_market_update_time_utc(&self.epic, None, self.update_time.as_deref());
         }
     }
 }
@@ -184,6 +284,43 @@ mod tests {
         assert_eq!(
             MarketHierarchyNode::build_path(Some("/Root/Child"), "Grandchild"),
             "/Root/Child/Grandchild"
+        );
+    }
+
+    #[test]
+    fn test_parse_market_update_time_utc_prefers_utc_and_never_invents_offset() {
+        let midnight = DateTime::parse_from_rfc3339("2024-01-01T00:00:00Z")
+            .expect("valid")
+            .with_timezone(&Utc);
+
+        assert_eq!(
+            parse_market_update_time_utc(
+                "EP",
+                Some("2024-01-01T00:00:00Z"),
+                Some("2024-01-01T01:00:00")
+            ),
+            Some(midnight)
+        );
+        assert_eq!(
+            parse_market_update_time_utc("EP", Some("2024-01-01T00:00:00"), None),
+            Some(midnight)
+        );
+        assert_eq!(
+            parse_market_update_time_utc("EP", None, Some("2024-01-01T01:00:00")),
+            None
+        );
+        assert_eq!(
+            parse_market_update_time_utc("EP", None, Some("2024-01-01T01:00:00+01:00")),
+            Some(midnight)
+        );
+        assert_eq!(parse_market_update_time_utc("EP", Some(""), Some("")), None);
+        assert_eq!(
+            parse_market_update_time_utc("EP", Some("19:18:41"), Some("20:18:41")),
+            None
+        );
+        assert_eq!(
+            parse_market_update_time_utc("EP", Some("not-a-date"), Some("also-bad")),
+            None
         );
     }
 

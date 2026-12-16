@@ -1,5 +1,7 @@
 use crate::presentation::market::{MarketData, MarketNode};
-use crate::storage::market_persistence::{MarketHierarchyNode, MarketInstrument};
+use crate::storage::market_persistence::{
+    MarketHierarchyNode, MarketInstrument, parse_market_update_time_utc,
+};
 use chrono::{DateTime, Utc};
 use sqlx::{AssertSqlSafe, Executor, PgPool, Row};
 use std::collections::HashMap;
@@ -33,32 +35,36 @@ impl MarketDatabaseService {
     pub async fn initialize_database(&self) -> Result<(), sqlx::Error> {
         info!("Initializing market database tables...");
 
-        // Create market_hierarchy_nodes table
+        // Create market_hierarchy_nodes table with exchange-scoped composite PK
+        // and composite self-referencing FK so multiple exchanges coexist cleanly.
         sqlx::query(
             r#"
             CREATE TABLE IF NOT EXISTS market_hierarchy_nodes (
-                id VARCHAR(255) PRIMARY KEY,
+                id VARCHAR(255) NOT NULL,
                 name VARCHAR(500) NOT NULL,
-                parent_id VARCHAR(255) REFERENCES market_hierarchy_nodes(id),
+                parent_id VARCHAR(255),
                 exchange VARCHAR(50) NOT NULL,
                 level INTEGER NOT NULL DEFAULT 0,
                 path TEXT NOT NULL,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (exchange, id),
+                FOREIGN KEY (exchange, parent_id)
+                    REFERENCES market_hierarchy_nodes(exchange, id)
             )
             "#,
         )
         .execute(&self.pool)
         .await?;
 
-        // Create market_instruments table
+        // Create market_instruments table with exchange-scoped composite PK and FK.
         sqlx::query(
             r#"
             CREATE TABLE IF NOT EXISTS market_instruments (
-                epic VARCHAR(255) PRIMARY KEY,
+                epic VARCHAR(255) NOT NULL,
                 instrument_name VARCHAR(500) NOT NULL,
                 instrument_type VARCHAR(100) NOT NULL,
-                node_id VARCHAR(255) NOT NULL REFERENCES market_hierarchy_nodes(id),
+                node_id VARCHAR(255) NOT NULL,
                 exchange VARCHAR(50) NOT NULL,
                 expiry VARCHAR(50) NOT NULL DEFAULT '',
                 high_limit_price DOUBLE PRECISION,
@@ -71,8 +77,61 @@ impl MarketDatabaseService {
                 bid DOUBLE PRECISION,
                 offer DOUBLE PRECISION,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (exchange, epic),
+                FOREIGN KEY (exchange, node_id)
+                    REFERENCES market_hierarchy_nodes(exchange, id)
             )
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        // Idempotent migration for databases created with the legacy single-column
+        // PKs `(id)` and `(epic)`: replaces PKs and FKs with `(exchange, id)` and
+        // `(exchange, epic)` inside one transaction.
+        sqlx::query(
+            r#"
+            DO $$
+            DECLARE
+                nodes_pk_cols int;
+                inst_pk_cols int;
+            BEGIN
+                SELECT array_length(conkey, 1) INTO nodes_pk_cols
+                FROM pg_constraint
+                WHERE conrelid = 'market_hierarchy_nodes'::regclass
+                  AND contype = 'p';
+
+                SELECT array_length(conkey, 1) INTO inst_pk_cols
+                FROM pg_constraint
+                WHERE conrelid = 'market_instruments'::regclass
+                  AND contype = 'p';
+
+                IF nodes_pk_cols = 1 OR inst_pk_cols = 1 THEN
+                    ALTER TABLE market_instruments
+                        DROP CONSTRAINT IF EXISTS market_instruments_node_id_fkey;
+                    ALTER TABLE market_hierarchy_nodes
+                        DROP CONSTRAINT IF EXISTS market_hierarchy_nodes_parent_id_fkey;
+                    ALTER TABLE market_instruments
+                        DROP CONSTRAINT IF EXISTS market_instruments_pkey;
+                    ALTER TABLE market_hierarchy_nodes
+                        DROP CONSTRAINT IF EXISTS market_hierarchy_nodes_pkey;
+
+                    ALTER TABLE market_hierarchy_nodes
+                        ADD PRIMARY KEY (exchange, id);
+                    ALTER TABLE market_hierarchy_nodes
+                        ADD CONSTRAINT market_hierarchy_nodes_exchange_parent_id_fkey
+                        FOREIGN KEY (exchange, parent_id)
+                        REFERENCES market_hierarchy_nodes(exchange, id);
+
+                    ALTER TABLE market_instruments
+                        ADD PRIMARY KEY (exchange, epic);
+                    ALTER TABLE market_instruments
+                        ADD CONSTRAINT market_instruments_exchange_node_id_fkey
+                        FOREIGN KEY (exchange, node_id)
+                        REFERENCES market_hierarchy_nodes(exchange, id);
+                END IF;
+            END $$;
             "#,
         )
         .execute(&self.pool)
@@ -374,7 +433,11 @@ impl MarketDatabaseService {
         table_name: &str,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     ) -> Result<(), sqlx::Error> {
-        let last_update_utc = self.convert_update_time(&market.update_time);
+        let last_update_utc = parse_market_update_time_utc(
+            &market.epic,
+            market.update_time_utc.as_deref(),
+            market.update_time.as_deref(),
+        );
 
         let insert_sql = format!(
             r#"
@@ -500,6 +563,11 @@ impl MarketDatabaseService {
         instrument.net_change = market.net_change;
         instrument.percentage_change = market.percentage_change;
         instrument.update_time = market.update_time.clone();
+        instrument.update_time_utc = parse_market_update_time_utc(
+            &market.epic,
+            market.update_time_utc.as_deref(),
+            market.update_time.as_deref(),
+        );
         instrument.bid = market.bid;
         instrument.offer = market.offer;
 
@@ -688,10 +756,9 @@ async fn insert_hierarchy_nodes_batch(
                 $1::text[], $2::text[], $3::text[], $4::text[],
                 $5::int4[], $6::text[], $7::timestamptz[], $8::timestamptz[]
             )
-            ON CONFLICT (id) DO UPDATE SET
+            ON CONFLICT (exchange, id) DO UPDATE SET
                 name = EXCLUDED.name,
                 parent_id = EXCLUDED.parent_id,
-                exchange = EXCLUDED.exchange,
                 level = EXCLUDED.level,
                 path = EXCLUDED.path,
                 updated_at = EXCLUDED.updated_at
@@ -776,11 +843,10 @@ async fn insert_market_instruments_batch(
                 $12::text[], $13::timestamptz[], $14::float8[], $15::float8[],
                 $16::timestamptz[], $17::timestamptz[]
             )
-            ON CONFLICT (epic) DO UPDATE SET
+            ON CONFLICT (exchange, epic) DO UPDATE SET
                 instrument_name = EXCLUDED.instrument_name,
                 instrument_type = EXCLUDED.instrument_type,
                 node_id = EXCLUDED.node_id,
-                exchange = EXCLUDED.exchange,
                 expiry = EXCLUDED.expiry,
                 high_limit_price = EXCLUDED.high_limit_price,
                 low_limit_price = EXCLUDED.low_limit_price,
