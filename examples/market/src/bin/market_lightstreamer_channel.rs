@@ -30,10 +30,15 @@ async fn process_updates(mut receiver: mpsc::Receiver<PriceData>) {
     info!("Starting market update processor task");
 
     while let Some(price_data) = receiver.recv().await {
-        match serde_json::to_string_pretty(&price_data) {
-            Ok(json) => info!("Received Market PriceData:\n{}", json),
-            Err(e) => error!("Failed to serialize PriceData: {}", e),
-        }
+        let epic = price_data.item_name.rsplit(':').next().unwrap_or("unknown");
+        info!(
+            epic,
+            bid = ?price_data.fields.bid_price1,
+            ask = ?price_data.fields.ask_price1,
+            dealing_flag = ?price_data.fields.dealing_flag,
+            timestamp = ?price_data.fields.timestamp,
+            "Received market price update"
+        );
     }
 
     info!("Market update processor task finished");
@@ -47,7 +52,7 @@ async fn main() -> Result<(), AppError> {
     let ws_info = http_client.ws_info().await?;
     debug!(
         server = %ws_info.server,
-        account_id = %ws_info.account_id,
+        account_id = %ig_client::utils::id::mask_account_id(&ws_info.account_id),
         "WebSocket info obtained"
     );
 

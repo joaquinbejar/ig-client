@@ -2,6 +2,22 @@
 
 ## [0.23.0] - Unreleased
 
+### Removed (breaking)
+
+- Removed retired `MARKET:{epic}` streaming APIs (`StreamerClient::market_subscribe`,
+  `StreamingMarketField`, `StreamingMarketData`, `MarketDataFields`,
+  `MarketListener`, `MarketListenerResult`, `market_data_from_item_update`)
+  because IG retired the `MARKET:` Lightstreamer group (#145, #149).
+- Removed dead `MARKET:`-only fields from `PriceFields` (`bid`, `offer`,
+  `change`, `change_pct`, `market_delay`, `market_state`, `update_time`) so
+  callers migrating from `MARKET:` to `PRICE:` get a compile-time error instead
+  of silent `None` values (#149).
+  - **Migration note (#148)**: Replace `StreamerClient::market_subscribe` with
+    `StreamerClient::price_subscribe` (or `QuoteStreamer` / `DynamicMarketStreamer`
+    with `StreamingPriceField`), and read `PriceFields::bid_price1`,
+    `ask_price1`, `net_chg`, `net_chg_pct`, `delay`, `dealing_flag`, and
+    `timestamp` instead of the removed `MARKET:` fields.
+
 ### Added
 
 - `AppError::HistoryPagination` for 1-based paginated history endpoints
@@ -20,6 +36,10 @@
 - Set minimum supported Rust version (MSRV) to `1.99` and upgrade
   `lightstreamer-rs` to `1.1` along with workspace dependencies to their latest
   stable releases.
+- Migrated `DynamicMarketStreamer` (with new `DynamicMarketStreamer::with_client`
+  constructor and automatic shutdown signalling when a `PRICE:` subscription is
+  refused) and all streaming examples to `PRICE:{accountId}:{epic}` without
+  logging account-scoped item names (#146, #147).
 
 ### Changed (breaking)
 

@@ -62,13 +62,20 @@ async fn main() -> Result<(), AppError> {
     // Spawn a task to handle incoming price data updates
     tokio::spawn(async move {
         while let Some(price_data) = receiver.recv().await {
-            info!("Price update - {}", price_data);
+            let epic = price_data.item_name.rsplit(':').next().unwrap_or("unknown");
+            info!(
+                epic,
+                bid = ?price_data.fields.bid_price1,
+                ask = ?price_data.fields.ask_price1,
+                dealing_flag = ?price_data.fields.dealing_flag,
+                timestamp = ?price_data.fields.timestamp,
+                "Price update"
+            );
         }
     });
 
-    // You can add more subscriptions here if needed
-    // For example, market data subscriptions:
-    // client.market_subscribe(...).await?;
+    // Additional subscriptions (e.g. account_subscribe, trade_subscribe) can be
+    // added on the same StreamerClient before calling connect().
 
     // Connect and maintain the connection
     // This will block until SIGINT/SIGTERM or connection failure

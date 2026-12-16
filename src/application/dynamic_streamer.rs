@@ -9,7 +9,7 @@
 //! This module provides a wrapper around `StreamerClient` that allows dynamic
 //! addition and removal of market subscriptions from multiple threads.
 
-use crate::application::client::StreamerClient;
+use crate::application::client::{Client, StreamerClient};
 use crate::error::AppError;
 use crate::model::streaming::StreamingPriceField;
 use crate::presentation::price::PriceData;
@@ -107,6 +107,9 @@ impl Drop for StartingReservation {
 /// }
 /// ```
 pub struct DynamicMarketStreamer {
+    /// Optional caller-supplied REST `Client` (controls the account used for
+    /// `PRICE:{accountId}:{epic}` subscriptions instead of reading from env).
+    client: Option<Client>,
     /// Set of EPICs currently subscribed
     epics: Arc<RwLock<HashSet<String>>>,
     /// Price fields to subscribe to (`PRICE:{accountId}:{epic}`)
@@ -165,9 +168,25 @@ impl DynamicMarketStreamer {
     /// ```
     #[must_use]
     pub fn new(fields: HashSet<StreamingPriceField>) -> Self {
+        Self::build(None, fields)
+    }
+
+    /// Creates a new dynamic market streamer bound to an existing [`Client`].
+    ///
+    /// Prefer this constructor when the caller already manages a [`Client`]
+    /// (for example after `switch_account` or in a multi-account service), so
+    /// `PRICE:{accountId}:{epic}` subscriptions use that client's account and
+    /// session rather than reading credentials from the process environment.
+    #[must_use]
+    pub fn with_client(client: Client, fields: HashSet<StreamingPriceField>) -> Self {
+        Self::build(Some(client), fields)
+    }
+
+    fn build(client: Option<Client>, fields: HashSet<StreamingPriceField>) -> Self {
         let (price_tx, price_rx) = mpsc::unbounded_channel();
 
         Self {
+            client,
             epics: Arc::new(RwLock::new(HashSet::new())),
             fields,
             price_tx: Arc::new(RwLock::new(Some(price_tx))),
@@ -553,7 +572,10 @@ impl DynamicMarketStreamer {
                     Ok(None)
                 }
                 res = async {
-                    let mut new_client = StreamerClient::new().await?;
+                    let mut new_client = match &self.client {
+                        Some(client) => StreamerClient::with_client(client).await?,
+                        None => StreamerClient::new().await?,
+                    };
                     let receiver = new_client.price_subscribe(epics, fields).await?;
                     Ok::<_, AppError>((new_client, receiver))
                 } => res.map(Some),
@@ -602,11 +624,20 @@ impl DynamicMarketStreamer {
                         // No `.await` points remain before publication finishes.
                         *is_connected_guard = true;
 
+                        // Create new shutdown signal and its completion handshake
+                        // before spawning the forwarder so an upstream subscription
+                        // refusal/closure signals shutdown.
+                        let signal = Arc::new(Notify::new());
+                        let (stopped_tx, stopped_rx) = tokio::sync::watch::channel(None);
+                        *shutdown_guard = Some(Arc::clone(&signal));
+                        *stopped_guard = Some(stopped_rx);
+
                         let mut receiver = receiver;
                         // Forward updates to the main channel. Guarded by
                         // generation so a superseded forwarder can never emit
                         // duplicate ticks.
                         let gen_ref = Arc::clone(&self.generation);
+                        let fwd_signal = Arc::clone(&signal);
                         let forwarder = price_tx_guard.as_ref().map(|tx| {
                             let tx = tx.clone();
                             tokio::spawn(async move {
@@ -619,15 +650,15 @@ impl DynamicMarketStreamer {
                                         break;
                                     }
                                 }
+                                if gen_ref.load(Ordering::SeqCst) == my_generation {
+                                    warn!(
+                                        "PRICE subscription stream closed unexpectedly; signalling streamer shutdown"
+                                    );
+                                    fwd_signal.notify_one();
+                                }
                                 debug!("Subscription forwarding task ended");
                             })
                         });
-
-                        // Create new shutdown signal and its completion handshake
-                        let signal = Arc::new(Notify::new());
-                        let (stopped_tx, stopped_rx) = tokio::sync::watch::channel(None);
-                        *shutdown_guard = Some(Arc::clone(&signal));
-                        *stopped_guard = Some(stopped_rx);
 
                         // Spawn connection task in background
                         let is_connected = Arc::clone(&self.is_connected);
@@ -778,6 +809,7 @@ impl DynamicMarketStreamer {
 impl Clone for DynamicMarketStreamer {
     fn clone(&self) -> Self {
         Self {
+            client: self.client.clone(),
             epics: Arc::clone(&self.epics),
             fields: self.fields.clone(),
             price_tx: Arc::clone(&self.price_tx),

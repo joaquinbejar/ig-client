@@ -18,8 +18,15 @@ use tracing::{debug, info, warn};
 const PRICE_FIELDS: [&str; 4] = ["BIDPRICE1", "ASKPRICE1", "DLG_FLAG", "TIMESTAMP"];
 
 fn callback(update: &PriceData) -> Result<(), AppError> {
-    let item = serde_json::to_string_pretty(&update)?;
-    info!("PriceData: {}", item);
+    let epic = update.item_name.rsplit(':').next().unwrap_or("unknown");
+    info!(
+        epic,
+        bid = ?update.fields.bid_price1,
+        ask = ?update.fields.ask_price1,
+        dealing_flag = ?update.fields.dealing_flag,
+        timestamp = ?update.fields.timestamp,
+        "Price update"
+    );
     Ok(())
 }
 
@@ -30,7 +37,7 @@ async fn main() -> Result<(), AppError> {
     let ws_info = http_client.ws_info().await?;
     debug!(
         server = %ws_info.server,
-        account_id = %ws_info.account_id,
+        account_id = %ig_client::utils::id::mask_account_id(&ws_info.account_id),
         "WebSocket info obtained"
     );
 

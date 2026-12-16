@@ -1971,10 +1971,9 @@ impl OperationsService for Client {
 
 /// Streaming client for IG Markets real-time data.
 ///
-/// One Lightstreamer session carries every IG channel: market data
-/// (`MARKET:`), detailed prices (`PRICE:`, served by the `Pricing` data
-/// adapter), trade confirmations (`TRADE:`), account balances (`ACCOUNT:`) and
-/// candles (`CHART:`). The data adapter is a property of the *subscription*, so
+/// One Lightstreamer session carries every IG channel: detailed prices
+/// (`PRICE:`, served by the `Pricing` data adapter), trade confirmations
+/// (`TRADE:`), account balances (`ACCOUNT:`), and candles (`CHART:`). The data adapter is a property of the *subscription*, so
 /// one session is enough — the pair of connections this type used to open was a
 /// workaround for the previous client library.
 ///
@@ -2018,7 +2017,7 @@ pub struct StreamerClient {
     converter_tasks: Vec<JoinHandle<()>>,
     // Flags indicating whether there is at least one active subscription of
     // each kind, so `connect` can report what it is actually waiting on.
-    has_market_stream_subs: bool,
+    has_non_price_subs: bool,
     has_price_stream_subs: bool,
 }
 
@@ -2079,7 +2078,7 @@ impl StreamerClient {
             session_events: None,
             shutdown_tx,
             converter_tasks: Vec::new(),
-            has_market_stream_subs: false,
+            has_non_price_subs: false,
             has_price_stream_subs: false,
         })
     }
@@ -2238,7 +2237,7 @@ impl StreamerClient {
                 crate::presentation::trade::TradeData::from(update).fields
             })
             .await?;
-        self.has_market_stream_subs = true;
+        self.has_non_price_subs = true;
 
         info!(
             account_id = %crate::utils::id::mask_account_id(&account_id),
@@ -2296,7 +2295,7 @@ impl StreamerClient {
                 crate::presentation::account::AccountData::from(update).fields
             })
             .await?;
-        self.has_market_stream_subs = true;
+        self.has_non_price_subs = true;
 
         info!(
             account_id = %crate::utils::id::mask_account_id(&account_id),
@@ -2452,7 +2451,7 @@ impl StreamerClient {
         let receiver = self
             .subscribe_and_convert(subscription, "chart", |update| ChartData::from(update))
             .await?;
-        self.has_market_stream_subs = true;
+        self.has_non_price_subs = true;
 
         info!("Chart subscription created for {epic_count} instruments (scale: {scale})");
         Ok(receiver)
@@ -2492,7 +2491,7 @@ impl StreamerClient {
         };
 
         info!(
-            market_subscriptions = self.has_market_stream_subs,
+            non_price_subscriptions = self.has_non_price_subs,
             price_subscriptions = self.has_price_stream_subs,
             "Streaming session running"
         );
