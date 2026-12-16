@@ -34,3 +34,4 @@ Cargo.lock
 .internalDoc/
 .windsurf/
 /.windsurfrules
+*.env

@@ -16,11 +16,11 @@ use crate::application::interfaces::watchlist::WatchlistService;
 #[cfg(feature = "streaming")]
 use crate::application::streaming_convert::StreamingUpdate;
 use crate::error::AppError;
-use crate::model::requests::RecentPricesRequest;
 use crate::model::requests::{
     AddToWatchlistRequest, CloseCostsRequest, CreateWatchlistRequest, EditCostsRequest,
     OpenCostsRequest, UpdateWorkingOrderRequest,
 };
+use crate::model::requests::{CategoryInstrumentsQuery, RecentPricesRequest};
 use crate::model::requests::{
     ClosePositionRequest, CreateOrderRequest, CreateWorkingOrderRequest, UpdatePositionRequest,
 };
@@ -83,9 +83,23 @@ const MARKET_DETAILS_CONCURRENCY: usize = 6;
 /// Requested size of each category page, within IG's documented 1..=1000 range.
 const CATEGORY_INSTRUMENTS_PAGE_SIZE: u32 = 500;
 
+/// Requested page size for IG UK two-level `OPTIONS` drill-down queries.
+/// IG UK's `referenceEpic` drill-down ignores `pageNumber` and accepts up to
+/// `1000` instruments per request, so requesting `1000` fetches a full
+/// `(referenceEpic, maturityType)` chain in a single page.
+const CATEGORY_OPTIONS_DRILLDOWN_PAGE_SIZE: u32 = 1_000;
+
 /// Maximum page requests per category, including the terminal empty page.
 /// Reaching this bound before a validated empty response is an error.
 const MAX_CATEGORY_PAGES: u32 = 1_000;
+
+/// Underlying metadata carried from an IG UK level-1 `OPTIONS` summary row to
+/// its expanded level-2 option contracts when IG omits those fields on children.
+struct OptionSummaryContext {
+    underlying_name: Option<String>,
+    market_type: Option<String>,
+    market_subtype: Option<String>,
+}
 
 /// Constructs a contextual error for a category traversal that cannot complete.
 #[cold]
@@ -98,11 +112,97 @@ fn catalog_pagination_error(category_id: &str, page_number: u32, reason: &str) -
     }
 }
 
+/// Builds the relative path and validated, URL-encoded query string for
+/// `GET /categories/{categoryId}/instruments`.
+#[must_use = "category path validation errors must be handled"]
+fn build_category_instruments_path(
+    category_id: &str,
+    query: &CategoryInstrumentsQuery,
+) -> Result<String, AppError> {
+    let mut path = format!("categories/{}/instruments", category_id);
+    let mut url = reqwest::Url::parse("http://localhost/").map_err(|err| {
+        AppError::InvalidInput(format!("failed to construct category query URL: {err}"))
+    })?;
+    let mut has_params = false;
+    {
+        let mut pairs = url.query_pairs_mut();
+        if let Some(page) = query.page_number {
+            pairs.append_pair("pageNumber", &page.to_string());
+            has_params = true;
+        }
+        if let Some(size) = query.page_size {
+            if !(1..=1000).contains(&size) {
+                return Err(AppError::InvalidInput(
+                    "pageSize must be between 1 and 1000".to_string(),
+                ));
+            }
+            pairs.append_pair("pageSize", &size.to_string());
+            has_params = true;
+        }
+        if let Some(reference_epic) = query.reference_epic.as_deref() {
+            let trimmed = reference_epic.trim();
+            if trimmed.is_empty() {
+                return Err(AppError::InvalidInput(
+                    "referenceEpic must not be empty".to_string(),
+                ));
+            }
+            pairs.append_pair("referenceEpic", trimmed);
+            has_params = true;
+        }
+        if let Some(maturity_type) = query.maturity_type.as_deref() {
+            let trimmed = maturity_type.trim();
+            if trimmed.is_empty() {
+                return Err(AppError::InvalidInput(
+                    "maturityType must not be empty".to_string(),
+                ));
+            }
+            pairs.append_pair("maturityType", trimmed);
+            has_params = true;
+        }
+    }
+    if has_params && let Some(encoded_query) = url.query() {
+        path = format!("{path}?{encoded_query}");
+    }
+    Ok(path)
+}
+
+/// Returns `true` when `metadata.totalPages` is present and `page_number` is
+/// already the last (or beyond the last) zero-based page.
+#[must_use]
+fn has_reached_total_pages(page_number: u32, response: &CategoryInstrumentsResponse) -> bool {
+    response
+        .metadata
+        .as_ref()
+        .and_then(|meta| meta.total_pages)
+        .is_some_and(|total_pages| {
+            total_pages == 0
+                || i64::from(page_number)
+                    .checked_add(1)
+                    .is_some_and(|next| next >= total_pages)
+        })
+}
+
+/// Returns the `referenceEpic` when a category row is an IG UK level-1
+/// underlying summary (`referenceEpic == epic`) rather than a tradeable option
+/// contract.
+#[must_use]
+fn option_summary_reference_epic(
+    instrument: &crate::presentation::market::CategoryInstrument,
+) -> Option<&str> {
+    let reference_epic = instrument
+        .reference_epic
+        .as_deref()
+        .map(str::trim)
+        .filter(|epic| !epic.is_empty())?;
+    (reference_epic == instrument.epic).then_some(reference_epic)
+}
+
 /// Validates the page identity and effective page size before accepting its rows.
 #[must_use = "invalid category pages must stop enumeration"]
 fn validate_category_page(
     category_id: &str,
     page_number: u32,
+    requested_page_size: u32,
     response: &CategoryInstrumentsResponse,
     effective_page_size: &mut Option<i64>,
 ) -> Result<(), AppError> {
@@ -120,12 +220,42 @@ fn validate_category_page(
             "response pageNumber does not match the requested page",
         ));
     }
-    if !(1..=i64::from(CATEGORY_INSTRUMENTS_PAGE_SIZE)).contains(&metadata.page_size) {
+    if !(1..=i64::from(requested_page_size)).contains(&metadata.page_size) {
         return Err(catalog_pagination_error(
             category_id,
             page_number,
             "response pageSize is outside the requested range",
         ));
+    }
+    if let Some(total_pages) = metadata.total_pages {
+        if total_pages < 0 {
+            return Err(catalog_pagination_error(
+                category_id,
+                page_number,
+                "response totalPages is negative",
+            ));
+        }
+        if total_pages == 0 && !response.instruments.is_empty() {
+            return Err(catalog_pagination_error(
+                category_id,
+                page_number,
+                "response contains instruments despite totalPages being zero",
+            ));
+        }
+        if total_pages > 0 && metadata.page_number >= total_pages {
+            return Err(catalog_pagination_error(
+                category_id,
+                page_number,
+                "response pageNumber exceeds totalPages",
+            ));
+        }
+        if total_pages > 0 && response.instruments.is_empty() {
+            return Err(catalog_pagination_error(
+                category_id,
+                page_number,
+                "response is empty despite totalPages indicating remaining pages",
+            ));
+        }
     }
     if effective_page_size.is_some_and(|size| size != metadata.page_size) {
         return Err(catalog_pagination_error(
@@ -597,6 +727,8 @@ impl MarketService for Client {
             let mut page_number = 0_u32;
             let mut effective_page_size = None;
             let mut seen_pages = HashSet::new();
+            let mut seen_drilldowns = HashSet::new();
+            let mut drilldowns: Vec<(String, Option<String>, OptionSummaryContext)> = Vec::new();
             loop {
                 let response = self
                     .get_category_instruments(
@@ -615,12 +747,10 @@ impl MarketService for Client {
                 validate_category_page(
                     &category.code,
                     page_number,
+                    CATEGORY_INSTRUMENTS_PAGE_SIZE,
                     &response,
                     &mut effective_page_size,
                 )?;
-                // IG documents no total or next-page marker. Require a validated
-                // empty response even after a short page; a failed request never
-                // stands in for the end of the category.
                 if response.instruments.is_empty() {
                     break;
                 }
@@ -637,25 +767,64 @@ impl MarketService for Client {
                 }
                 // Compare identities, not quotes: a repeated page may contain
                 // updated prices or a different row order while making no progress.
-                let mut page_epics: Vec<String> = response
+                // Two-level UK summary pages can legitimately share the same
+                // underlying EPIC across pages with different maturities/expiries,
+                // so include maturity and expiry for summary rows while keeping
+                // EPIC-only identities for flat contract listings.
+                let mut page_identities: Vec<(
+                    String,
+                    Option<String>,
+                    Option<String>,
+                    Option<i64>,
+                )> = response
                     .instruments
                     .iter()
-                    .map(|instrument| instrument.epic.clone())
+                    .map(|instrument| {
+                        if option_summary_reference_epic(instrument).is_some() {
+                            (
+                                instrument.epic.clone(),
+                                instrument.maturity_type.clone(),
+                                Some(instrument.expiry.clone()),
+                                instrument.expiry_timestamp,
+                            )
+                        } else {
+                            (instrument.epic.clone(), None, None, None)
+                        }
+                    })
                     .collect();
-                page_epics.sort_unstable();
-                page_epics.dedup();
-                if !seen_pages.insert(page_epics) {
+                page_identities.sort_unstable();
+                page_identities.dedup();
+                if !seen_pages.insert(page_identities) {
                     return Err(catalog_pagination_error(
                         &category.code,
                         page_number,
                         "a nonempty instrument page was repeated",
                     ));
                 }
+                let reached_end = has_reached_total_pages(page_number, &response);
                 for instrument in response.instruments {
+                    if let Some(reference_epic) = option_summary_reference_epic(&instrument) {
+                        let key = (reference_epic.to_owned(), instrument.maturity_type.clone());
+                        if seen_drilldowns.insert(key.clone()) {
+                            drilldowns.push((
+                                key.0,
+                                key.1,
+                                OptionSummaryContext {
+                                    underlying_name: instrument.underlying_name,
+                                    market_type: instrument.market_type,
+                                    market_subtype: instrument.market_subtype,
+                                },
+                            ));
+                        }
+                        continue;
+                    }
                     // The first listing of an EPIC wins, including across categories.
                     if seen_epics.insert(instrument.epic.clone()) {
                         all_markets.push(MarketData::from(instrument));
                     }
+                }
+                if reached_end {
+                    break;
                 }
                 page_number = page_number.checked_add(1).ok_or_else(|| {
                     catalog_pagination_error(&category.code, page_number, "page counter overflowed")
@@ -666,6 +835,119 @@ impl MarketService for Client {
                         page_number,
                         "category page request limit reached before an empty page",
                     ));
+                }
+            }
+
+            // IG UK `OPTIONS` returns level-1 underlying summaries
+            // (`referenceEpic == epic`); expand each unique `(referenceEpic,
+            // maturityType)` pair into its actual option contracts. IG EU
+            // returns flat contracts directly, so `drilldowns` is empty there.
+            for (reference_epic, maturity_type, parent_ctx) in drilldowns {
+                let mut drill_page = 0_u32;
+                let mut drill_effective_page_size = None;
+                let mut drill_seen_pages = HashSet::new();
+                loop {
+                    let query = CategoryInstrumentsQuery {
+                        page_number: Some(drill_page),
+                        page_size: Some(CATEGORY_OPTIONS_DRILLDOWN_PAGE_SIZE),
+                        reference_epic: Some(reference_epic.clone()),
+                        maturity_type: maturity_type.clone(),
+                    };
+                    let endpoint = build_category_instruments_path(&category.code, &query)
+                        .map_err(|source| AppError::CatalogRequest {
+                            endpoint: format!("categories/{}/instruments", category.code),
+                            source: Box::new(source),
+                        })?;
+                    let response = self
+                        .get_category_instruments_filtered(&category.code, &query)
+                        .await
+                        .map_err(|source| AppError::CatalogRequest {
+                            endpoint,
+                            source: Box::new(source),
+                        })?;
+                    // IG UK's options drill-down ignores `pageNumber` and always
+                    // returns page 0. Fail with `CatalogPagination` rather than
+                    // returning a silently incomplete catalog when a chain spans
+                    // more than `CATEGORY_OPTIONS_DRILLDOWN_PAGE_SIZE` contracts.
+                    if drill_page > 0
+                        && response
+                            .metadata
+                            .as_ref()
+                            .is_some_and(|meta| meta.page_number == 0)
+                    {
+                        return Err(catalog_pagination_error(
+                            &category.code,
+                            drill_page,
+                            "options drill-down ignored pageNumber and returned page 0",
+                        ));
+                    }
+                    validate_category_page(
+                        &category.code,
+                        drill_page,
+                        CATEGORY_OPTIONS_DRILLDOWN_PAGE_SIZE,
+                        &response,
+                        &mut drill_effective_page_size,
+                    )?;
+                    if response.instruments.is_empty() {
+                        break;
+                    }
+                    if response
+                        .instruments
+                        .iter()
+                        .any(|instrument| instrument.epic.trim().is_empty())
+                    {
+                        return Err(catalog_pagination_error(
+                            &category.code,
+                            drill_page,
+                            "instrument EPIC is empty",
+                        ));
+                    }
+                    let mut page_epics: Vec<String> = response
+                        .instruments
+                        .iter()
+                        .map(|instrument| instrument.epic.clone())
+                        .collect();
+                    page_epics.sort_unstable();
+                    page_epics.dedup();
+                    if !drill_seen_pages.insert(page_epics) {
+                        return Err(catalog_pagination_error(
+                            &category.code,
+                            drill_page,
+                            "a nonempty instrument page was repeated",
+                        ));
+                    }
+                    let reached_end = has_reached_total_pages(drill_page, &response);
+                    for mut instrument in response.instruments {
+                        if instrument.underlying_name.is_none() {
+                            instrument.underlying_name = parent_ctx.underlying_name.clone();
+                        }
+                        if instrument.market_type.is_none() {
+                            instrument.market_type = parent_ctx.market_type.clone();
+                        }
+                        if instrument.market_subtype.is_none() {
+                            instrument.market_subtype = parent_ctx.market_subtype.clone();
+                        }
+                        if seen_epics.insert(instrument.epic.clone()) {
+                            all_markets.push(MarketData::from(instrument));
+                        }
+                    }
+                    if reached_end {
+                        break;
+                    }
+                    drill_page = drill_page.checked_add(1).ok_or_else(|| {
+                        catalog_pagination_error(
+                            &category.code,
+                            drill_page,
+                            "page counter overflowed",
+                        )
+                    })?;
+                    if drill_page >= MAX_CATEGORY_PAGES {
+                        return Err(catalog_pagination_error(
+                            &category.code,
+                            drill_page,
+                            "category page request limit reached before an empty page",
+                        ));
+                    }
                 }
             }
         }
@@ -725,28 +1007,30 @@ impl MarketService for Client {
         page_number: Option<u32>,
         page_size: Option<u32>,
     ) -> Result<CategoryInstrumentsResponse, AppError> {
-        let mut path = format!("categories/{}/instruments", category_id);
+        let query = CategoryInstrumentsQuery {
+            page_number,
+            page_size,
+            reference_epic: None,
+            maturity_type: None,
+        };
+        self.get_category_instruments_filtered(category_id, &query)
+            .await
+    }
 
-        let mut query_params = Vec::new();
-        if let Some(page) = page_number {
-            query_params.push(format!("pageNumber={}", page));
-        }
-        if let Some(size) = page_size {
-            if !(1..=1000).contains(&size) {
-                return Err(AppError::InvalidInput(
-                    "pageSize must be between 1 and 1000".to_string(),
-                ));
-            }
-            query_params.push(format!("pageSize={}", size));
-        }
-
-        if !query_params.is_empty() {
-            path = format!("{}?{}", path, query_params.join("&"));
-        }
+    async fn get_category_instruments_filtered(
+        &self,
+        category_id: &str,
+        query: &CategoryInstrumentsQuery,
+    ) -> Result<CategoryInstrumentsResponse, AppError> {
+        let path = build_category_instruments_path(category_id, query)?;
 
         info!(
-            "Getting instruments for category: {} (page: {:?}, size: {:?})",
-            category_id, page_number, page_size
+            category_id,
+            page = ?query.page_number,
+            size = ?query.page_size,
+            reference_epic = ?query.reference_epic,
+            maturity_type = ?query.maturity_type,
+            "Getting instruments for category"
         );
         let result: CategoryInstrumentsResponse = self.http_client.get(&path, Some(1)).await?;
         debug!(
