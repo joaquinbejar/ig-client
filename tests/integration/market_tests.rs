@@ -440,3 +440,184 @@ fn test_categories_options_eu_and_uk() {
         }
     });
 }
+
+/// Outcome of a single compatibility matrix step or profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatrixOutcome {
+    Passed,
+    Failed,
+    Skipped,
+    InconclusiveAllowance,
+}
+
+fn classify_matrix_error(err: &AppError) -> MatrixOutcome {
+    match err {
+        AppError::RateLimitExceeded
+        | AppError::ApiKeyAllowanceExceeded
+        | AppError::AccountAllowanceExceeded
+        | AppError::HistoricalDataAllowanceExceeded { .. } => MatrixOutcome::InconclusiveAllowance,
+        _ => MatrixOutcome::Failed,
+    }
+}
+
+fn load_regional_demo_config(
+    prefix: &str,
+    api_version: u8,
+    get_var: impl Fn(&str) -> Option<String>,
+) -> Option<Result<Config, String>> {
+    let vars = [
+        format!("{prefix}_USERNAME"),
+        format!("{prefix}_PASSWORD"),
+        format!("{prefix}_ACCOUNT_ID"),
+        format!("{prefix}_API_KEY"),
+    ];
+    let values: Vec<Option<String>> = vars
+        .iter()
+        .map(|k| get_var(k).filter(|v| !v.trim().is_empty()))
+        .collect();
+    if values.iter().all(Option::is_none) {
+        return None;
+    }
+    if values.iter().any(Option::is_none) {
+        return Some(Err(format!(
+            "partial credentials configured for {prefix}; set all four vars"
+        )));
+    }
+    let base_url = get_var(&format!("{prefix}_REST_BASE_URL"))
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "https://demo-api.ig.com/gateway/deal".to_string());
+    if !base_url.contains("demo-api.ig.com") {
+        return Some(Err(format!(
+            "refusing non-demo base URL for {prefix} compatibility matrix"
+        )));
+    }
+    let mut cfg = Config::from_credentials(Credentials::new(
+        values[0].clone().unwrap_or_default(),
+        values[1].clone().unwrap_or_default(),
+        values[2].clone().unwrap_or_default(),
+        values[3].clone().unwrap_or_default(),
+    ));
+    cfg.rest_api.base_url = base_url;
+    cfg.api_version = Some(api_version);
+    Some(Ok(cfg))
+}
+
+#[test]
+fn test_demo_matrix_config_loader_and_allowance_classification() {
+    // Missing variables -> None (Skipped).
+    assert!(load_regional_demo_config("IG_EU", 2, |_| None).is_none());
+
+    // Partial variables -> Some(Err(_)).
+    let partial = load_regional_demo_config("IG_EU", 2, |k| {
+        (k == "IG_EU_USERNAME").then(|| "user".to_string())
+    });
+    assert!(matches!(partial, Some(Err(_))));
+
+    // Non-demo base URL -> refused.
+    let live = load_regional_demo_config("IG_EU", 3, |k| match k {
+        "IG_EU_REST_BASE_URL" => Some("https://api.ig.com/gateway/deal".to_string()),
+        _ => Some("synthetic".to_string()),
+    });
+    assert!(matches!(live, Some(Err(_))));
+
+    // Complete demo variables -> Some(Ok(cfg)).
+    let demo = load_regional_demo_config("IG_UK", 3, |k| match k {
+        "IG_UK_REST_BASE_URL" => None,
+        _ => Some("synthetic".to_string()),
+    });
+    assert!(matches!(demo, Some(Ok(cfg)) if cfg.api_version == Some(3)));
+
+    // Allowance errors classify separately from hard failures.
+    assert_eq!(
+        classify_matrix_error(&AppError::ApiKeyAllowanceExceeded),
+        MatrixOutcome::InconclusiveAllowance
+    );
+    assert_eq!(
+        classify_matrix_error(&AppError::AccountAllowanceExceeded),
+        MatrixOutcome::InconclusiveAllowance
+    );
+    assert_eq!(
+        classify_matrix_error(&AppError::NotFound),
+        MatrixOutcome::Failed
+    );
+}
+
+/// Opt-in live compatibility matrix covering EU v2, EU v3, UK v2, and UK v3
+/// against IG Demo (`IG_EU_*` and `IG_UK_*` env vars). Never runs in CI.
+///
+/// Run manually with:
+/// `cargo test --test integration_tests test_eu_uk_demo_compatibility_matrix -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn test_eu_uk_demo_compatibility_matrix() {
+    use std::num::NonZeroUsize;
+    use std::time::{Duration, Instant};
+
+    setup_logger();
+    let rt = Runtime::new().expect("Failed to create runtime");
+
+    rt.block_on(async {
+        let profiles = [
+            ("EU", "IG_EU", 2_u8),
+            ("EU", "IG_EU", 3_u8),
+            ("UK", "IG_UK", 2_u8),
+            ("UK", "IG_UK", 3_u8),
+        ];
+
+        for (region, prefix, version) in profiles {
+            let Some(cfg_res) =
+                load_regional_demo_config(prefix, version, |k| std::env::var(k).ok())
+            else {
+                info!(region, version, outcome = ?MatrixOutcome::Skipped, "missing regional demo credentials");
+                continue;
+            };
+            let cfg = cfg_res.expect("valid demo config");
+            let client = Client::with_config(cfg).expect("client builds");
+
+            let start = Instant::now();
+            let pos_res = client.get_positions().await;
+            let pos_outcome = match pos_res {
+                Ok(_) => MatrixOutcome::Passed,
+                Err(ref e) => classify_matrix_error(e),
+            };
+            info!(region, version, step = "positions", outcome = ?pos_outcome, elapsed_ms = start.elapsed().as_millis());
+
+            let start = Instant::now();
+            let cat_res = client.get_categories().await;
+            let cat_outcome = match cat_res {
+                Ok(ref c) if !c.categories.is_empty() => MatrixOutcome::Passed,
+                Ok(_) => MatrixOutcome::Failed,
+                Err(ref e) => classify_matrix_error(e),
+            };
+            info!(region, version, step = "categories", outcome = ?cat_outcome, elapsed_ms = start.elapsed().as_millis());
+
+            let start = Instant::now();
+            let search_res = client.search_markets("EURUSD").await;
+            let sample_epic = match &search_res {
+                Ok(m) => m.markets.first().map(|x| x.epic.clone()),
+                Err(_) => None,
+            };
+            let search_outcome = match search_res {
+                Ok(ref m) if !m.markets.is_empty() => MatrixOutcome::Passed,
+                Ok(_) => MatrixOutcome::Failed,
+                Err(ref e) => classify_matrix_error(e),
+            };
+            info!(region, version, step = "search", outcome = ?search_outcome, elapsed_ms = start.elapsed().as_millis());
+
+            if let Some(epic) = sample_epic {
+                let start = Instant::now();
+                let streamer = QuoteStreamer::new(
+                    client.clone(),
+                    NonZeroUsize::new(2).expect("non-zero"),
+                );
+                let quote_res = streamer.quote(&epic, Duration::from_secs(5)).await;
+                let close_res = streamer.close().await;
+                let stream_outcome = match (quote_res, close_res) {
+                    (Ok(_), Ok(())) => MatrixOutcome::Passed,
+                    (Err(ref e), _) | (_, Err(ref e)) => classify_matrix_error(e),
+                };
+                info!(region, version, step = "price_stream", outcome = ?stream_outcome, elapsed_ms = start.elapsed().as_millis());
+            }
+        }
+    });
+}

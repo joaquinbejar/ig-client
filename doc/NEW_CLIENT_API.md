@@ -41,12 +41,12 @@ use ig_client::error::AppError;
 
 #[tokio::main]
 async fn main() -> Result<(), AppError> {
-    // Create client - authentication is handled automatically!
-    let client = Client::new();
-    
+    // Create client from environment / `.env` (lazy authentication on first request)
+    let client = Client::try_new()?;
+
     // Make API calls using service traits
     let accounts = client.get_accounts().await?;
-    
+
     println!("Accounts: {:?}", accounts);
     Ok(())
 }
@@ -63,13 +63,22 @@ That's it! No need to:
 
 ### Creating a Client
 
-```rust
-// Create and authenticate immediately
-let client = Client::new(config).await?;
+Both constructors are synchronous and **lazy**: they build the HTTP client
+without performing network I/O, and authenticate automatically on the first
+request.
 
-// Or create without authenticating (lazy initialization)
-let client = Client::new_lazy(config);
-// Authentication happens on first request
+```rust
+// Convenience path: reads `.env` and `IG_*` environment variables
+let client = Client::try_new()?;
+
+// Explicit path (for embedders): uses caller-supplied Config without reading `.env`
+let config = Config::from_credentials(Credentials::new(
+    username,
+    password,
+    account_id,
+    api_key,
+));
+let client = Client::with_config(config)?;
 ```
 
 ### Making Requests
@@ -100,9 +109,14 @@ let response: Response = client.request(
 
 ### Account Management
 
+Passing `Some(true)` to `switch_account` is intentionally unsupported and
+returns `AppError::InvalidInput`: mutating IG's persistent login default is an
+account-management side effect that this client does not perform. Pass `None`
+(or `Some(false)`) to switch for this client instance only.
+
 ```rust
-// Switch to a different account
-client.switch_account("ACCOUNT_ID", Some(true)).await?;
+// Switch to a different account for this client only
+client.switch_account("ACCOUNT_ID", None).await?;
 
 // Get current session info
 let session = client.get_session().await?;
@@ -191,7 +205,7 @@ let accounts = account_service.get_accounts(&session).await?;
 
 ```rust
 // Create client
-let client = Client::new(Config::new()).await?;
+let client = Client::try_new()?;
 
 // Make requests - everything is handled automatically!
 let accounts: AccountsResponse = client.get("/accounts").await?;
@@ -205,7 +219,7 @@ let accounts: AccountsResponse = client.get("/accounts").await?;
 You can still use the new client with existing service implementations:
 
 ```rust
-let client = Client::new(config).await?;
+let client = Client::with_config(config)?;
 
 // Get the underlying Auth instance
 let auth = client.auth();
@@ -223,7 +237,7 @@ let markets = market_service.get_market_navigation(&session).await?;
 For applications that run for extended periods:
 
 ```rust
-let client = Client::new(config).await?;
+let client = Client::with_config(config)?;
 
 // The client handles token refresh automatically
 loop {
@@ -272,7 +286,7 @@ for account in accounts.accounts {
    let account_service = AccountServiceImpl::new(config, http_client);
    
    // New
-   let client = Client::new(config).await?;
+   let client = Client::with_config(config)?;
    ```
 
 2. **Replace authentication**:
@@ -370,7 +384,7 @@ Client
 The `Client` is thread-safe and can be shared across threads:
 
 ```rust
-let client = Arc::new(Client::new(config).await?);
+let client = Arc::new(Client::with_config(config)?);
 
 let client_clone = client.clone();
 tokio::spawn(async move {

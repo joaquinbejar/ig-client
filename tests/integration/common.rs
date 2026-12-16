@@ -37,7 +37,10 @@ pub async fn login_with_account_switch_async() -> Result<Session, String> {
     // based on the configured account_id
     match http_client.get_session().await {
         Ok(session) => {
-            info!("Logged in with account: {}", session.account_id);
+            info!(
+                "Logged in with account: {}",
+                ig_client::utils::id::mask_account_id(&session.account_id)
+            );
             Ok(session)
         }
         Err(e) => Err(format!("Failed to login: {e:?}")),
