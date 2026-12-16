@@ -1884,3 +1884,316 @@ async fn test_pool_trading_moves_off_a_refused_primary() {
         "the refused primary tried once"
     );
 }
+
+/// Regression for #127: v2 login must serialize per key, never publish the
+/// default login account before `PUT /session` completes (even if a concurrent
+/// waiter is cancelled mid-switch), and preserve the switched account B across
+/// a subsequent 401 re-authentication on `GET /positions` v2.
+#[tokio::test]
+async fn test_v2_auth_serializes_switch_and_preserves_switched_account_on_401() {
+    let server = MockServer::start().await;
+    use std::sync::Arc;
+    use wiremock::matchers::header;
+    Mock::given(method("POST"))
+        .and(path("/session"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("CST", "CST-DEF")
+                .insert_header("X-SECURITY-TOKEN", "XST-DEF")
+                .set_body_json(serde_json::json!({
+                    "accountType": "CFD",
+                    "accountInfo": {
+                        "balance": 0.0,
+                        "deposit": 0.0,
+                        "profitLoss": 0.0,
+                        "available": 0.0
+                    },
+                    "currencyIsoCode": "EUR",
+                    "currencySymbol": "€",
+                    "currentAccountId": "DEFAULT_ACC",
+                    "lightstreamerEndpoint": "https://example.invalid",
+                    "accounts": [
+                        {"accountId": "DEFAULT_ACC", "accountName": "Default", "preferred": true, "accountType": "CFD"},
+                        {"accountId": "ACC-A", "accountName": "A", "preferred": false, "accountType": "CFD"},
+                        {"accountId": "ACC-B", "accountName": "B", "preferred": false, "accountType": "CFD"}
+                    ],
+                    "clientId": "CLIENT",
+                    "timezoneOffset": 0,
+                    "hasActiveDemoAccounts": true,
+                    "hasActiveLiveAccounts": false,
+                    "trailingStopsEnabled": false,
+                    "reroutingEnvironment": null,
+                    "dealingEnabled": true
+                })),
+        )
+        .mount(&server)
+        .await;
+
+    // Gate `PUT /session` for ACC-A with a small delay so a concurrent caller
+    // hits the in-flight switch.
+    Mock::given(method("PUT"))
+        .and(path("/session"))
+        .and(wiremock::matchers::body_partial_json(
+            serde_json::json!({"accountId": "ACC-A"}),
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(120))
+                .insert_header("CST", "CST-A")
+                .insert_header("X-SECURITY-TOKEN", "XST-A")
+                .set_body_json(serde_json::json!({"trailingStopsEnabled": false})),
+        )
+        .mount(&server)
+        .await;
+
+    // `PUT /session` for ACC-B returns `XST-B`.
+    Mock::given(method("PUT"))
+        .and(path("/session"))
+        .and(wiremock::matchers::body_partial_json(
+            serde_json::json!({"accountId": "ACC-B"}),
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("CST", "CST-B")
+                .insert_header("X-SECURITY-TOKEN", "XST-B")
+                .set_body_json(serde_json::json!({"trailingStopsEnabled": false})),
+        )
+        .mount(&server)
+        .await;
+
+    // First `GET /positions` with XST-B returns 401; replay after re-auth must
+    // still carry XST-B (NOT XST-DEF or XST-A) and succeed.
+    Mock::given(method("GET"))
+        .and(path("/positions"))
+        .and(header("X-SECURITY-TOKEN", "XST-B"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+            "errorCode": "error.security.client-token-invalid"
+        })))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/positions"))
+        .and(header("X-SECURITY-TOKEN", "XST-B"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+
+    let mut cfg = pool_config_burst(&server.uri(), "key-v2", 50, 1, 50);
+    cfg.api_version = Some(2);
+    cfg.credentials.account_id = "ACC-A".to_string();
+    let client = Arc::new(HttpClient::new_lazy(cfg).expect("client builds"));
+
+    // Launch two concurrent session fetches while `PUT /session` (ACC-A) is in
+    // flight; cancel the second waiter mid-switch and verify the first gets
+    // ACC-A (never DEFAULT_ACC).
+    let c1 = Arc::clone(&client);
+    let c2 = Arc::clone(&client);
+    let h1 = tokio::spawn(async move { c1.get_session().await });
+    let h2 = tokio::spawn(async move { c2.get_session().await });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    h2.abort();
+    let sess = h1
+        .await
+        .expect("task joined")
+        .expect("initial login selected ACC-A");
+    assert_eq!(sess.account_id, "ACC-A");
+    assert_eq!(sess.x_security_token.as_deref(), Some("XST-A"));
+
+    // Switch A -> B, then trigger 401 on GET /positions v2.
+    client
+        .switch_account("ACC-B", None)
+        .await
+        .expect("switch to ACC-B succeeds");
+    let res = client.get::<Dummy>("/positions", Some(2)).await;
+    assert!(
+        res.is_ok(),
+        "GET /positions should replay once for ACC-B after 401, got {res:?}"
+    );
+
+    // Every `/positions` request must have used XST-B, never XST-DEF or XST-A.
+    let position_tokens: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.url.path() == "/positions")
+        .map(|r| {
+            r.headers
+                .get("X-SECURITY-TOKEN")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(position_tokens, vec!["XST-B", "XST-B"]);
+}
+
+/// Regression for #128: switching accounts on OAuth (v3) must update both
+/// `GET /session?fetchSessionTokens=true` (`IG-ACCOUNT-ID`) and the returned
+/// `WebsocketInfo.account_id`, both before and after a session refresh.
+#[tokio::test]
+async fn test_oauth_switch_account_uses_selected_account_for_ws_info_before_and_after_refresh() {
+    use wiremock::matchers::header;
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/session"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "clientId": "CLIENT",
+            "accountId": "ACC-A",
+            "timezoneOffset": 0,
+            "lightstreamerEndpoint": "https://ls.example.invalid",
+            "oauthToken": {
+                "access_token": "ACCESS-TOK",
+                "refresh_token": "REFRESH-TOK",
+                "scope": "profile",
+                "token_type": "Bearer",
+                "expires_in": "3600"
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/session"))
+        .and(wiremock::matchers::query_param(
+            "fetchSessionTokens",
+            "true",
+        ))
+        .and(header("IG-ACCOUNT-ID", "ACC-B"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("CST", "CST-B")
+                .insert_header("X-SECURITY-TOKEN", "XST-B")
+                .set_body_json(serde_json::json!({})),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/data"))
+        .and(header("IG-ACCOUNT-ID", "ACC-B"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+            "errorCode": "error.security.oauth-token-invalid"
+        })))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/data"))
+        .and(header("IG-ACCOUNT-ID", "ACC-B"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+
+    let mut cfg = pool_config_burst(&server.uri(), "key-v3", 50, 1, 50);
+    cfg.api_version = Some(3);
+    cfg.credentials.account_id = "ACC-A".to_string();
+    let client = HttpClient::new_lazy(cfg).expect("client builds");
+
+    client
+        .switch_account("ACC-B", None)
+        .await
+        .expect("OAuth switch succeeds");
+
+    // Before refresh: ws_info must fetch tokens and report ACC-B.
+    let ws1 = client.ws_info().await.expect("ws_info before refresh");
+    assert_eq!(ws1.account_id, "ACC-B");
+    assert_eq!(ws1.cst.as_deref(), Some("CST-B"));
+    assert_eq!(ws1.x_security_token.as_deref(), Some("XST-B"));
+
+    // Trigger an OAuth refresh via 401 on REST call (must stay on ACC-B).
+    let res = client.get::<Dummy>("/data", Some(1)).await;
+    assert!(res.is_ok(), "REST call after refresh uses ACC-B: {res:?}");
+
+    // After refresh: ws_info must STILL use ACC-B.
+    let ws2 = client.ws_info().await.expect("ws_info after refresh");
+    assert_eq!(ws2.account_id, "ACC-B");
+    assert_eq!(ws2.cst.as_deref(), Some("CST-B"));
+    assert_eq!(ws2.x_security_token.as_deref(), Some("XST-B"));
+}
+
+/// Regression for #140: `HttpClient::logout()` must revoke every warmed API key
+/// slot without logging into cold slots, always clear local sessions, and
+/// surface a partial revocation failure.
+#[tokio::test]
+async fn test_pool_logout_revokes_all_warmed_slots_and_leaves_cold_keys_cold() {
+    use wiremock::matchers::header;
+    let server = MockServer::start().await;
+    mount_login_ok(&server).await;
+
+    // First call on key-a hits API key allowance so the pool rotates and warms
+    // key-b; key-c remains cold.
+    Mock::given(method("GET"))
+        .and(path("/data"))
+        .and(header("X-IG-API-KEY", "key-a"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+            "errorCode": "error.public-api.exceeded-api-key-allowance"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/data"))
+        .and(header("X-IG-API-KEY", "key-b"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
+        .mount(&server)
+        .await;
+
+    // Logout: key-a succeeds, key-b fails with 400 (non-retryable), key-c must never be called.
+    Mock::given(method("DELETE"))
+        .and(path("/session"))
+        .and(header("X-IG-API-KEY", "key-a"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/session"))
+        .and(header("X-IG-API-KEY", "key-b"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+            "errorCode": "error.logout.failed"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/session"))
+        .and(header("X-IG-API-KEY", "key-c"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let cfg = pool_config_burst(&server.uri(), "key-a,key-b,key-c", 50, 1, 50);
+    let client = HttpClient::new_lazy(cfg).expect("client builds");
+
+    // Warm key-a and key-b; key-c stays cold.
+    let res = client.get::<Dummy>("/data", Some(1)).await;
+    assert!(res.is_ok(), "rotated to key-b: {res:?}");
+    assert_eq!(logins_with(&server, "key-a").await, 1);
+    assert_eq!(logins_with(&server, "key-b").await, 1);
+    assert_eq!(logins_with(&server, "key-c").await, 0);
+
+    // Logout reports key-b's failure, revokes key-a and attempts key-b, clears
+    // both local sessions, and never logs into key-c.
+    let logout_res = client.logout().await;
+    assert!(
+        logout_res.is_err(),
+        "partial revocation failure must be reported"
+    );
+    assert!(
+        !client.auth().has_ready_session().await,
+        "local session must be cleared even when revocation fails"
+    );
+    assert_eq!(
+        logins_with(&server, "key-c").await,
+        0,
+        "cold key must stay cold during logout"
+    );
+}

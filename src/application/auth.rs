@@ -20,8 +20,8 @@ use crate::error::{AppError, AuthError};
 pub(crate) use crate::model::auth::{SecurityHeaders, SessionResponse};
 use crate::model::retry::RetryConfig;
 use reqwest::{Client, Method};
-use std::sync::Arc;
-use tokio::sync::RwLock;
+use std::sync::{Arc, Mutex as StdMutex};
+use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, error, info, warn};
 // `OAuthToken` and `chrono::Utc` are only referenced from the unit tests below
 // (the `Session` data type that used them in production moved to
@@ -134,6 +134,13 @@ pub struct Auth {
     config: Arc<Config>,
     client: Client,
     session: Arc<RwLock<Option<Session>>>,
+    /// Serializes login, refresh, account switch, and logout per API key so
+    /// concurrent callers never publish or observe a half-selected session.
+    auth_lock: Arc<Mutex<()>>,
+    /// Effective trading account for this `Auth`. Initialized from
+    /// `config.credentials.account_id` and updated on account switches so
+    /// subsequent re-authentications preserve the selected account.
+    selected_account: Arc<StdMutex<String>>,
     // `RateLimiter` is `Clone` and already wraps each governor bucket in an
     // `Arc`, so it is shared directly without an outer `RwLock`: the limiter is
     // configured once at construction and never write-swapped.
@@ -204,13 +211,36 @@ impl Auth {
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
 
+        let initial_account = config.credentials.account_id.clone();
         Ok(Self {
             config,
             client,
             session: Arc::new(RwLock::new(None)),
+            auth_lock: Arc::new(Mutex::new(())),
+            selected_account: Arc::new(StdMutex::new(initial_account)),
             rate_limiter,
             account_limiter: None,
         })
+    }
+
+    /// Reads the currently effective account ID for this `Auth`.
+    #[must_use]
+    fn effective_account_id(&self) -> String {
+        match self.selected_account.lock() {
+            Ok(g) => g.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Updates the effective account ID for this `Auth` (used by `HttpClient`
+    /// when switching accounts so subsequent refreshes and streaming token
+    /// requests stay on the selected account).
+    pub(crate) fn set_effective_account_id(&self, account_id: &str) {
+        let mut guard = match self.selected_account.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = account_id.to_owned();
     }
 
     /// Gets WebSocket connection information for Lightstreamer, reusing the
@@ -230,15 +260,46 @@ impl Auth {
     /// Returns [`AppError`] when the session cannot be retrieved (login or token
     /// refresh failure).
     pub async fn ws_info(&self) -> Result<WebsocketInfo, AppError> {
+        let effective = self.effective_account_id();
+        self.ws_info_for_account(Some(&effective), self.account_limiter.as_ref())
+            .await
+    }
+
+    /// Gets WebSocket connection information for Lightstreamer using an
+    /// explicit selected-account snapshot (and its account-wide rate limiter).
+    ///
+    /// For OAuth (v3) sessions, both the `GET /session?fetchSessionTokens=true`
+    /// request's `IG-ACCOUNT-ID` header and the returned [`WebsocketInfo`] use
+    /// `selected_account` when provided, ensuring newly created streamers
+    /// subscribe under the currently selected account rather than the initial
+    /// login account. Existing Lightstreamer subscriptions keep the identity
+    /// they were created with.
+    ///
+    /// # Errors
+    /// Returns [`AppError`] when session retrieval or streaming-token fetching
+    /// fails.
+    pub(crate) async fn ws_info_for_account(
+        &self,
+        selected_account: Option<&str>,
+        account_limiter: Option<&RateLimiter>,
+    ) -> Result<WebsocketInfo, AppError> {
         let session = self.get_session().await?;
         let mut info = session.get_websocket_info();
         // An OAuth (v3) session carries no CST / X-SECURITY-TOKEN, and
         // Lightstreamer authenticates with nothing else: its password is the
         // token pair. IG hands the pair for an OAuth session on request.
-        if session.api_version == 3 && (info.cst.is_none() || info.x_security_token.is_none()) {
-            let (cst, x_security_token) = self.fetch_session_tokens(&session).await?;
-            info.cst = Some(cst);
-            info.x_security_token = Some(x_security_token);
+        if session.api_version == 3 {
+            let target_account = selected_account
+                .filter(|acct| !acct.is_empty() && *acct != crate::constants::DEFAULT_ACCOUNT_ID)
+                .unwrap_or(session.account_id.as_str());
+            info.account_id = target_account.to_owned();
+            if info.cst.is_none() || info.x_security_token.is_none() {
+                let (cst, x_security_token) = self
+                    .fetch_session_tokens(&session, target_account, account_limiter)
+                    .await?;
+                info.cst = Some(cst);
+                info.x_security_token = Some(x_security_token);
+            }
         }
         Ok(info)
     }
@@ -249,7 +310,12 @@ impl Auth {
     /// # Errors
     /// Returns [`AppError::Unauthorized`] when the session has no OAuth token or
     /// IG answers without the pair, and the request's own errors otherwise.
-    async fn fetch_session_tokens(&self, session: &Session) -> Result<(String, String), AppError> {
+    async fn fetch_session_tokens(
+        &self,
+        session: &Session,
+        account_id: &str,
+        account_limiter: Option<&RateLimiter>,
+    ) -> Result<(String, String), AppError> {
         let oauth = session.oauth_token.as_ref().ok_or(AppError::Unauthorized)?;
         let url = format!(
             "{}/session?fetchSessionTokens=true",
@@ -261,11 +327,15 @@ impl Auth {
             ("Content-Type", "application/json"),
             ("Version", "1"),
             ("Authorization", bearer.as_str()),
-            ("IG-ACCOUNT-ID", session.account_id.as_str()),
+            ("IG-ACCOUNT-ID", account_id),
         ];
+        let pacing = Pacing {
+            key: &self.rate_limiter,
+            account: account_limiter.or(self.account_limiter.as_ref()),
+        };
         let response = make_http_request_with_account(
             &self.client,
-            self.pacing(),
+            pacing,
             Method::GET,
             &url,
             headers,
@@ -345,55 +415,63 @@ impl Auth {
     /// # Errors
     /// Returns [`AppError`] when login or token refresh fails.
     pub async fn get_session(&self) -> Result<Session, AppError> {
-        let session = self.session.read().await;
-
-        if let Some(sess) = session.as_ref() {
-            // Refresh proactively once the session enters its refresh margin. The
-            // margin is derived from the session type so it matches the one
-            // `refresh_token` re-checks with — otherwise the refresh detour would
-            // hand back the same near-expired session (the old 300s/1s mismatch).
-            let margin = proactive_refresh_margin_secs(sess);
-            if sess.needs_token_refresh(Some(margin)) {
-                drop(session); // Release read lock
-                debug!(margin_secs = margin, "session within refresh margin");
-                return self.refresh_token().await;
+        {
+            let session = self.session.read().await;
+            if let Some(sess) = session.as_ref() {
+                let margin = proactive_refresh_margin_secs(sess);
+                if !sess.needs_token_refresh(Some(margin)) {
+                    return Ok(sess.clone());
+                }
             }
-            return Ok(sess.clone());
         }
 
-        drop(session);
+        // Serialize login / proactive refresh per key so concurrent callers
+        // wait for the in-flight authentication and never observe an
+        // intermediate (unswitched) v2 session.
+        let _guard = self.auth_lock.lock().await;
+        {
+            let session = self.session.read().await;
+            if let Some(sess) = session.as_ref() {
+                let margin = proactive_refresh_margin_secs(sess);
+                if !sess.needs_token_refresh(Some(margin)) {
+                    return Ok(sess.clone());
+                }
+                debug!(margin_secs = margin, "session within refresh margin");
+                drop(session);
+                return self.login_locked().await;
+            }
+        }
 
-        // No session exists, need to login
         info!("No active session, logging in");
-        self.login().await
+        self.login_locked().await
     }
 
     /// Performs initial login to IG Markets API
     ///
     /// Automatically detects API version from config and uses appropriate authentication method.
+    /// Serialized per key; on v2, any required account switch completes *before*
+    /// the session is published so concurrent callers or cancellations can never
+    /// observe the login's default account.
     ///
     /// # Returns
     /// * `Ok(Session)` - Authenticated session
     /// * `Err(AppError)` - If login fails
     pub async fn login(&self) -> Result<Session, AppError> {
+        let _guard = self.auth_lock.lock().await;
+        self.login_locked().await
+    }
+
+    /// Inner login implementation. Caller MUST hold `self.auth_lock`.
+    async fn login_locked(&self) -> Result<Session, AppError> {
         let api_version = self.config.api_version.unwrap_or(2);
 
         debug!("Logging in with API v{}", api_version);
 
-        let session = if api_version == 3 {
+        let mut session = if api_version == 3 {
             self.login_oauth().await?
         } else {
             self.login_v2().await?
         };
-
-        // Store session. The write guard is scoped so it is released before any
-        // account-selection switch below: `switch_account` reads `self.session`
-        // via `get_session`, and holding the guard across that call would
-        // deadlock.
-        {
-            let mut sess = self.session.write().await;
-            *sess = Some(session.clone());
-        }
 
         info!(
             "✓ Login successful, account: {}",
@@ -401,28 +479,18 @@ impl Auth {
         );
 
         // v2 account selection: the v2 `/session` response reports IG's
-        // current/default account, which may differ from the configured one.
-        // Switch to the configured account when it is set and differs. This
-        // cannot recurse: the session was just stored above, so
-        // `switch_account` -> `get_session` returns the cached (valid) session
-        // and never triggers another login. OAuth (v3) already pins the account
-        // in `login_oauth`, so it is skipped here.
+        // current/default account, which may differ from the effective account
+        // (configured account or a previously switched-to account). Complete
+        // the switch *before* publishing `self.session` so concurrent callers
+        // or a cancelled future never observe the wrong default account.
         if api_version != 3 {
-            let configured = self.config.credentials.account_id.clone();
-            if should_switch_account(api_version, &configured, &session.account_id) {
-                info!("selecting configured account after v2 login");
-                // `Box::pin` breaks the compile-time async recursion cycle
-                // (login -> switch_account -> get_session -> login). The cycle
-                // is runtime-bounded: the session was stored above, so
-                // `get_session` returns it without logging in again.
-                // The session stored above is the *login's* account, not the
-                // configured one. If the switch fails, leaving it cached would
-                // let the next request run silently against the wrong account -
-                // or spin on 401 - so the session is cleared and the caller sees
-                // the failure. Local state and the selected account move
-                // together or not at all.
-                return match Box::pin(self.switch_account(&configured, None)).await {
-                    Ok(session) => Ok(session),
+            let target = self.effective_account_id();
+            if should_switch_account(api_version, &target, &session.account_id) {
+                info!("selecting target account after v2 login");
+                match self.perform_switch_account(&session, &target, None).await {
+                    Ok(switched) => {
+                        session = switched;
+                    }
                     Err(e) => {
                         {
                             let mut sess = self.session.write().await;
@@ -432,10 +500,15 @@ impl Auth {
                             "account selection failed after login; cleared the \
                              session rather than keeping the login's default account"
                         );
-                        Err(e)
+                        return Err(e);
                     }
-                };
+                }
             }
+        }
+
+        {
+            let mut sess = self.session.write().await;
+            *sess = Some(session.clone());
         }
 
         Ok(session)
@@ -564,9 +637,13 @@ impl Auth {
 
         let response: SessionResponse = response.json().await?;
         let mut session = response.get_session();
-        if session.account_id != self.config.credentials.account_id {
-            session.account_id = self.config.credentials.account_id.clone();
-        };
+        let effective = self.effective_account_id();
+        if !effective.is_empty()
+            && effective != crate::constants::DEFAULT_ACCOUNT_ID
+            && session.account_id != effective
+        {
+            session.account_id = effective;
+        }
 
         // A v2-shaped body on the v3 path (server-side mismatch) must not panic;
         // surface it as a typed error instead.
@@ -595,6 +672,7 @@ impl Auth {
     /// Returns [`AppError`] when a required login fails (network, credentials, or
     /// rate limiting).
     pub async fn refresh_token(&self) -> Result<Session, AppError> {
+        let _guard = self.auth_lock.lock().await;
         let current_session = {
             let session = self.session.read().await;
             session.clone()
@@ -610,13 +688,13 @@ impl Auth {
                     margin_secs = margin,
                     "session within refresh margin, logging in"
                 );
-                self.login().await
+                self.login_locked().await
             } else {
                 Ok(sess)
             }
         } else {
             warn!("No session to refresh, performing login");
-            self.login().await
+            self.login_locked().await
         }
     }
 
@@ -646,7 +724,8 @@ impl Auth {
     /// or rate limiting).
     pub async fn force_refresh(&self) -> Result<Session, AppError> {
         debug!("forcing re-authentication, ignoring local expiry");
-        self.login().await
+        let _guard = self.auth_lock.lock().await;
+        self.login_locked().await
     }
 
     /// Switches to a different trading account
@@ -663,7 +742,22 @@ impl Auth {
         account_id: &str,
         default_account: Option<bool>,
     ) -> Result<Session, AppError> {
-        let current_session = self.get_session().await?;
+        let _guard = self.auth_lock.lock().await;
+        let current_session = {
+            let session = self.session.read().await;
+            match session.as_ref() {
+                Some(sess)
+                    if !sess.needs_token_refresh(Some(proactive_refresh_margin_secs(sess))) =>
+                {
+                    Some(sess.clone())
+                }
+                _ => None,
+            }
+        };
+        let current_session = match current_session {
+            Some(sess) => sess,
+            None => self.login_locked().await?,
+        };
 
         if matches!(current_session.api_version, 3) {
             return Err(AppError::InvalidInput(
@@ -672,6 +766,7 @@ impl Auth {
         }
 
         if current_session.account_id == account_id {
+            self.set_effective_account_id(account_id);
             debug!(
                 "Already on account {}",
                 crate::utils::id::mask_account_id(account_id)
@@ -679,6 +774,31 @@ impl Auth {
             return Ok(current_session);
         }
 
+        let new_session = self
+            .perform_switch_account(&current_session, account_id, default_account)
+            .await?;
+
+        self.set_effective_account_id(account_id);
+        {
+            let mut session = self.session.write().await;
+            *session = Some(new_session.clone());
+        }
+
+        info!(
+            "✓ Switched to account: {}",
+            crate::utils::id::mask_account_id(account_id)
+        );
+        Ok(new_session)
+    }
+
+    /// Issues `PUT /session` (v1) against `current_session` without mutating
+    /// `self.session`. Callers decide when to publish the returned session.
+    async fn perform_switch_account(
+        &self,
+        current_session: &Session,
+        account_id: &str,
+        default_account: Option<bool>,
+    ) -> Result<Session, AppError> {
         info!(
             "Switching to account: {}",
             crate::utils::id::mask_account_id(account_id)
@@ -694,10 +814,6 @@ impl Auth {
             body["defaultAccount"] = serde_json::json!(default);
         }
 
-        // Build headers with authentication. Only the v2 (CST /
-        // X-SECURITY-TOKEN) path is reachable here: OAuth sessions
-        // (`api_version == 3`) are rejected above, so no `Authorization: Bearer`
-        // branch is needed.
         let api_key = self.config.credentials.api_key.clone();
         let cst;
         let x_security_token;
@@ -742,31 +858,16 @@ impl Auth {
             .and_then(|v| v.to_str().ok())
             .map(String::from);
 
-        // IG re-issues X-SECURITY-TOKEN on a successful switch. Its absence on a
-        // 2xx response is anomalous (proxy stripping / response-shape drift): the
-        // old token is kept below, but flag it since it will 401 the next call.
         if new_x_security_token.is_none() {
             warn!("switch response carried no X-SECURITY-TOKEN; keeping the previous token");
         }
 
-        // After switching, update the session with the fresh tokens and the new
-        // account id.
         let mut new_session = apply_switch_headers(
             current_session.clone(),
             new_cst.as_deref(),
             new_x_security_token.as_deref(),
         );
         new_session.account_id = account_id.to_string();
-
-        {
-            let mut session = self.session.write().await;
-            *session = Some(new_session.clone());
-        }
-
-        info!(
-            "✓ Switched to account: {}",
-            crate::utils::id::mask_account_id(account_id)
-        );
         Ok(new_session)
     }
 
@@ -791,10 +892,11 @@ impl Auth {
     /// reason other than an already-invalid session (401). The local session is
     /// cleared regardless.
     pub async fn logout(&self) -> Result<(), AppError> {
+        let _guard = self.auth_lock.lock().await;
         info!("Logging out");
 
-        // Snapshot the current session without holding the lock across the HTTP
-        // call. With no session there is nothing to revoke server-side.
+        // Snapshot the current session without holding the read lock across the
+        // HTTP call. With no session there is nothing to revoke server-side.
         let current_session = {
             let session = self.session.read().await;
             session.clone()

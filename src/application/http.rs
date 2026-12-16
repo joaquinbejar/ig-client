@@ -734,10 +734,13 @@ impl HttpClient {
     }
 
     /// Gets WebSocket connection information for Lightstreamer, reusing the
-    /// cached session.
+    /// cached session and the currently selected account snapshot.
     ///
-    /// Delegates to [`Auth::ws_info`], which returns the cached session when it
-    /// is valid and only logs in when needed.
+    /// For OAuth (v3) clients, both the `GET /session?fetchSessionTokens=true`
+    /// request and the returned [`WebsocketInfo`] use the selected account from
+    /// [`Self::switch_account`] rather than the initial login account. Existing
+    /// Lightstreamer subscriptions keep the identity they were created with;
+    /// newly created streamers use the selected account.
     ///
     /// # Returns
     /// * `Ok(WebsocketInfo)` - Server endpoint, authentication tokens, and
@@ -747,7 +750,10 @@ impl HttpClient {
     /// # Errors
     /// Returns [`AppError`] when the session cannot be retrieved.
     pub async fn ws_info(&self) -> Result<WebsocketInfo, AppError> {
-        self.primary_auth().ws_info().await
+        let (selected_account, account_limiter) = self.selected_account();
+        self.primary_auth()
+            .ws_info_for_account(Some(&selected_account), Some(&account_limiter))
+            .await
     }
 
     /// Gets WebSocket connection information for Lightstreamer
@@ -1236,7 +1242,10 @@ impl HttpClient {
         }
 
         // Both models end here: the account in force, and the bucket metered
-        // against it, are replaced under one lock.
+        // against it, are replaced under one lock. Keep every slot's effective
+        // account in sync so refreshes and streaming token requests stay on the
+        // selected account. Existing Lightstreamer subscriptions retain the
+        // identity they were created with; new streamers will use `account_id`.
         let limiter = Self::build_account_limiter(account_id);
         {
             let mut guard = match self.selected.lock() {
@@ -1245,6 +1254,9 @@ impl HttpClient {
             };
             guard.id = account_id.to_string();
             guard.limiter = limiter;
+        }
+        for slot in &self.pool {
+            slot.auth.set_effective_account_id(account_id);
         }
         debug!(
             account = %crate::utils::id::mask_account_id(account_id),
@@ -1259,9 +1271,34 @@ impl HttpClient {
         self.primary_auth().get_session().await
     }
 
-    /// Logs out
+    /// Logs out every authenticated API key slot in the pool without logging
+    /// into unused (cold) slots.
+    ///
+    /// Every warmed slot's local session is cleared even if one or more
+    /// server-side revocations fail. If any revocation fails, the first error
+    /// is returned after all warmed slots have been processed.
+    ///
+    /// # Errors
+    /// Returns the first [`AppError`] encountered while revoking warmed slots;
+    /// all local sessions are cleared regardless.
     pub async fn logout(&self) -> Result<(), AppError> {
-        self.primary_auth().logout().await
+        let mut first_error: Option<AppError> = None;
+        for slot in &self.pool {
+            if let Err(err) = slot.auth.logout().await {
+                warn!(
+                    key = %redact_key(&slot.api_key),
+                    error = %err,
+                    "failed to revoke API key slot session on logout; local session cleared"
+                );
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// Gets Auth reference
