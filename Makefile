@@ -161,15 +161,11 @@ check-spanish:
 .PHONY: zip
 zip:
 	@git rev-parse --is-inside-work-tree >/dev/null 2>&1 || (echo "❌  make zip must be run inside a Git checkout"; exit 1)
-	@echo "Creating $(ZIP_NAME) from tracked Git files only..."
-	@tmp_zip="$$(mktemp -t ig-client-archive.XXXXXX).zip"; \
-	rm -f "$$tmp_zip"; \
-	git ls-files -z \
-		| tr '\0' '\n' \
-		| grep -v -E '(^|/)\.|^target/|^Cargo\.lock$$' \
-		| zip -q -@ "$$tmp_zip" \
-		&& mv -f "$$tmp_zip" "$(ZIP_NAME)" \
-		|| (rm -f "$$tmp_zip"; exit 1)
+	@echo "Creating $(ZIP_NAME) from tracked Git tree (HEAD)..."
+	@tmp_dir="$$(mktemp -d)"; \
+	trap 'rm -rf "$$tmp_dir"' EXIT; \
+	git archive --format=zip --output="$$tmp_dir/archive.zip" HEAD -- . ':!.*' ':!*/.*' ':!Cargo.lock' \
+		&& mv -f "$$tmp_dir/archive.zip" "$(ZIP_NAME)"
 	@echo "$(ZIP_NAME) created successfully."
 
 

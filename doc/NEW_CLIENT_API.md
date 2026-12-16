@@ -83,28 +83,32 @@ let client = Client::with_config(config)?;
 
 ### Making Requests
 
+`Client` exposes typed methods through its service traits (`AccountService`,
+`MarketService`, `OrderService`, `WatchlistService`, `SentimentService`,
+`CostsService`, `OperationsService`):
+
 ```rust
-// GET request
-let accounts: AccountsResponse = client.get("/accounts").await?;
+use ig_client::application::interfaces::account::AccountService;
+use ig_client::application::interfaces::order::OrderService;
 
-// POST request
-let body = CreateOrderRequest { /* ... */ };
-let response: OrderResponse = client.post("/workingorders/otc", body).await?;
+// Account endpoints
+let accounts = client.get_accounts().await?;
+let positions = client.get_positions().await?;
 
-// PUT request
-let body = UpdateOrderRequest { /* ... */ };
-let response: OrderResponse = client.put("/workingorders/otc/123", body).await?;
+// Working orders
+let created = client.create_working_order(&create_request).await?;
+let updated = client.update_working_order("DEAL_ID", &update_request).await?;
+client.delete_working_order("DEAL_ID").await?;
+```
 
-// DELETE request
-let response: DeleteResponse = client.delete("/workingorders/otc/123").await?;
+If you need low-level REST calls with an explicit IG API version number (`u8`),
+use `HttpClient` directly:
 
-// Custom request with specific API version
-let response: Response = client.request(
-    Method::GET,
-    "/accounts",
-    None::<()>,
-    Some("2")  // Use API v2
-).await?;
+```rust
+use ig_client::application::http::HttpClient;
+
+let http_client = HttpClient::new_lazy(config)?;
+let accounts: AccountsResponse = http_client.get("accounts", Some(1)).await?;
 ```
 
 ### Account Management
@@ -118,17 +122,17 @@ account-management side effect that this client does not perform. Pass `None`
 // Switch to a different account for this client only
 client.switch_account("ACCOUNT_ID", None).await?;
 
-// Get current session info
-let session = client.get_session().await?;
-println!("Current account: {}", session.account_id);
+// Get current streaming / session account info
+let ws_info = client.ws_info().await?;
+println!("Current account: {}", ws_info.account_id);
 
-// Check if using OAuth
+// For direct session inspection or logout, use HttpClient:
+let http_client = HttpClient::new_lazy(config)?;
+let session = http_client.get_session().await?;
 if session.is_oauth() {
     println!("Using OAuth authentication");
 }
-
-// Logout
-client.logout().await?;
+http_client.logout().await?;
 ```
 
 ## How It Works
@@ -143,8 +147,8 @@ The client automatically handles OAuth token expiration:
 
 ```rust
 // You just make requests - token management is automatic!
-for i in 1..=100 {
-    let accounts = client.get("/accounts").await?;
+for _ in 1..=100 {
+    let accounts = client.get_accounts().await?;
     // Even if token expires during the loop, it's handled automatically
     tokio::time::sleep(Duration::from_secs(60)).await;
 }
@@ -157,7 +161,7 @@ The client provides clean error handling:
 ```rust
 use ig_client::error::AppError;
 
-match client.get::<AccountsResponse>("/accounts").await {
+match client.get_accounts().await {
     Ok(accounts) => println!("Success: {:?}", accounts),
     Err(AppError::Unauthorized) => println!("Authentication failed"),
     Err(AppError::OAuthTokenExpired) => {
@@ -208,8 +212,8 @@ let accounts = account_service.get_accounts(&session).await?;
 let client = Client::try_new()?;
 
 // Make requests - everything is handled automatically!
-let accounts: AccountsResponse = client.get("/accounts").await?;
-let accounts: AccountsResponse = client.get("/accounts").await?;
+let accounts = client.get_accounts().await?;
+let positions = client.get_positions().await?;
 ```
 
 ## Advanced Usage
@@ -221,11 +225,10 @@ You can still use the new client with existing service implementations:
 ```rust
 let client = Client::with_config(config)?;
 
-// Get the underlying Auth instance
-let auth = client.auth();
-
-// Get current session
-let session = client.get_session().await?;
+// Build an HttpClient when you need direct access to Auth or Session
+let http_client = HttpClient::new_lazy(config)?;
+let auth = http_client.auth();
+let session = http_client.get_session().await?;
 
 // Use with existing services
 let market_service = MarketServiceImpl::new(config, http_client);
@@ -242,7 +245,7 @@ let client = Client::with_config(config)?;
 // The client handles token refresh automatically
 loop {
     // Make requests without worrying about token expiration
-    let accounts = client.get::<AccountsResponse>("/accounts").await?;
+    let accounts = client.get_accounts().await?;
     
     // Process data...
     
@@ -252,7 +255,8 @@ loop {
 
 ### Type-Safe Responses
 
-Use your own response types:
+All service trait methods return strongly typed response structs, and
+`HttpClient` also supports custom `Deserialize` types:
 
 ```rust
 #[derive(Deserialize)]
@@ -269,7 +273,7 @@ struct Account {
     balance: Balance,
 }
 
-let accounts: AccountsResponse = client.get("/accounts").await?;
+let accounts: AccountsResponse = http_client.get("accounts", Some(1)).await?;
 for account in accounts.accounts {
     println!("Account: {} - {}", account.account_id, account.account_name);
 }
@@ -305,7 +309,7 @@ for account in accounts.accounts {
    let accounts = account_service.get_accounts(&session).await?;
    
    // New
-   let accounts: AccountsResponse = client.get("/accounts").await?;
+   let accounts = client.get_accounts().await?;
    ```
 
 4. **Remove token refresh logic**:
@@ -388,7 +392,7 @@ let client = Arc::new(Client::with_config(config)?);
 
 let client_clone = client.clone();
 tokio::spawn(async move {
-    let accounts = client_clone.get::<AccountsResponse>("/accounts").await?;
+    let accounts = client_clone.get_accounts().await?;
     // ...
 });
 ```
