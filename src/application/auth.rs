@@ -123,6 +123,67 @@ fn ensure_oauth_session(session: Session) -> Result<Session, AppError> {
     }
 }
 
+#[derive(Clone)]
+enum SharedRefreshError {
+    Unauthorized,
+    OAuthTokenExpired,
+    RateLimitExceeded,
+    ApiKeyAllowanceExceeded,
+    AccountAllowanceExceeded,
+    BadCredentials,
+    MissingSessionToken(String),
+    Unexpected(reqwest::StatusCode),
+    InvalidInput(String),
+    Deserialization(String),
+    Other(String),
+}
+
+impl SharedRefreshError {
+    fn from_app_error(err: &AppError) -> Self {
+        match err {
+            AppError::Unauthorized => Self::Unauthorized,
+            AppError::OAuthTokenExpired => Self::OAuthTokenExpired,
+            AppError::RateLimitExceeded => Self::RateLimitExceeded,
+            AppError::ApiKeyAllowanceExceeded => Self::ApiKeyAllowanceExceeded,
+            AppError::AccountAllowanceExceeded => Self::AccountAllowanceExceeded,
+            AppError::Auth(AuthError::BadCredentials) => Self::BadCredentials,
+            AppError::Auth(AuthError::MissingSessionToken(h)) => {
+                Self::MissingSessionToken(h.clone())
+            }
+            AppError::Auth(AuthError::RateLimitExceeded) => Self::RateLimitExceeded,
+            AppError::Unexpected(code) | AppError::Auth(AuthError::Unexpected(code)) => {
+                Self::Unexpected(*code)
+            }
+            AppError::InvalidInput(msg) => Self::InvalidInput(msg.clone()),
+            AppError::Deserialization(msg) => Self::Deserialization(msg.clone()),
+            other => Self::Other(other.to_string()),
+        }
+    }
+
+    fn into_app_error(self) -> AppError {
+        match self {
+            Self::Unauthorized => AppError::Unauthorized,
+            Self::OAuthTokenExpired => AppError::OAuthTokenExpired,
+            Self::RateLimitExceeded => AppError::RateLimitExceeded,
+            Self::ApiKeyAllowanceExceeded => AppError::ApiKeyAllowanceExceeded,
+            Self::AccountAllowanceExceeded => AppError::AccountAllowanceExceeded,
+            Self::BadCredentials => AppError::Auth(AuthError::BadCredentials),
+            Self::MissingSessionToken(h) => AppError::Auth(AuthError::MissingSessionToken(h)),
+            Self::Unexpected(code) => AppError::Unexpected(code),
+            Self::InvalidInput(msg) => AppError::InvalidInput(msg),
+            Self::Deserialization(msg) => AppError::Deserialization(msg),
+            Self::Other(msg) => AppError::Auth(AuthError::Other(msg)),
+        }
+    }
+}
+
+type InFlightRefreshSlot = StdMutex<
+    Option<(
+        u64,
+        watch::Receiver<Option<Result<Session, SharedRefreshError>>>,
+    )>,
+>;
+
 /// Authentication manager for IG Markets API
 ///
 /// Handles all authentication operations including:
@@ -131,9 +192,6 @@ fn ensure_oauth_session(session: Session) -> Result<Session, AppError> {
 /// - Account switching
 /// - Session management
 /// - Rate limiting for API requests
-type InFlightRefreshSlot =
-    StdMutex<Option<(u64, watch::Receiver<Option<Result<Session, String>>>)>>;
-
 pub struct Auth {
     config: Arc<Config>,
     client: Client,
@@ -793,7 +851,7 @@ impl Auth {
                     Ok(val) => {
                         return match val.clone() {
                             Some(Ok(sess)) => Ok(sess),
-                            Some(Err(msg)) => Err(AppError::Auth(AuthError::Other(msg))),
+                            Some(Err(shared_err)) => Err(shared_err.into_app_error()),
                             None => continue,
                         };
                     }
@@ -873,7 +931,7 @@ impl Auth {
                     let _ = tx.send(Some(Ok(sess.clone())));
                 }
                 Err(err) => {
-                    let _ = tx.send(Some(Err(err.to_string())));
+                    let _ = tx.send(Some(Err(SharedRefreshError::from_app_error(err))));
                 }
             }
             return res;
@@ -926,22 +984,19 @@ impl Auth {
             return Ok(current_session);
         }
 
-        let new_session = match self
-            .perform_switch_account(&current_session, account_id, default_account)
-            .await
+        // Take the cached session out BEFORE issuing `PUT /session` so that
+        // both a failed/incomplete switch response AND a mid-flight future
+        // cancellation (e.g. caller timeout) force a fresh login rather than
+        // leaving a potentially invalidated token cached.
         {
-            Ok(sess) => sess,
-            Err(e) => {
-                // If IG accepted PUT /session but returned an incomplete
-                // response (or the switch failed mid-flight), clear the cached
-                // session so the next operation forces a fresh login rather
-                // than reusing a potentially invalidated token.
-                let mut session = self.session.write().await;
-                *session = None;
-                self.session_generation.fetch_add(1, Ordering::AcqRel);
-                return Err(e);
-            }
-        };
+            let mut session = self.session.write().await;
+            *session = None;
+            self.session_generation.fetch_add(1, Ordering::AcqRel);
+        }
+
+        let new_session = self
+            .perform_switch_account(&current_session, account_id, default_account)
+            .await?;
 
         {
             let mut session = self.session.write().await;

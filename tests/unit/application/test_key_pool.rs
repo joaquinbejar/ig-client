@@ -2473,28 +2473,50 @@ async fn test_concurrent_401_forced_refreshes_collapse_into_single_login() {
 }
 
 /// Regression for #127: simultaneous 401 responses followed by a failed login
-/// must share the single failed login across all queued callers (only ONE
-/// failed login attempt), while allowing a later independent call to retry.
-#[tokio::test]
+/// must share the single failed login (preserving the typed error variant)
+/// across all queued callers, while allowing a later independent call to retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_concurrent_401_failed_login_shares_failure_and_allows_later_retry() {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
     use wiremock::matchers::header;
+
+    const UNIQUE_ACC: &str = "ACC-FAIL-SHARE-127";
 
     let server = MockServer::start().await;
     let login_count = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new((Mutex::new(0usize), Condvar::new()));
+
+    struct Counting401 {
+        gate: Arc<(Mutex<usize>, Condvar)>,
+    }
+    impl wiremock::Respond for Counting401 {
+        fn respond(&self, _request: &wiremock::Request) -> ResponseTemplate {
+            let (lock, cvar) = &*self.gate;
+            let mut count = lock.lock().expect("gate lock");
+            *count += 1;
+            cvar.notify_all();
+            ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "errorCode": "error.security.client-token-invalid"
+            }))
+        }
+    }
 
     struct FlakyLogin {
         count: Arc<AtomicUsize>,
+        gate: Arc<(Mutex<usize>, Condvar)>,
     }
     impl wiremock::Respond for FlakyLogin {
         fn respond(&self, _request: &wiremock::Request) -> ResponseTemplate {
             let n = self.count.fetch_add(1, Ordering::SeqCst) + 1;
             if n == 2 {
-                // Second login (during concurrent 401 wave) fails with 400
-                // (non-retryable) after a small delay so all waiters join.
-                return ResponseTemplate::new(400)
-                    .set_delay(Duration::from_millis(80))
+                // Wait deterministically until all 5 401 responses have been
+                // served so every waiter joins this single failed login.
+                let (lock, cvar) = &*self.gate;
+                let guard = lock.lock().expect("gate lock");
+                let _ = cvar.wait_timeout_while(guard, Duration::from_secs(2), |c| *c < 5);
+                return ResponseTemplate::new(401)
+                    .set_delay(Duration::from_millis(50))
                     .set_body_json(serde_json::json!({
                         "errorCode": "error.security.invalid-details"
                     }));
@@ -2512,10 +2534,10 @@ async fn test_concurrent_401_failed_login_shares_failure_and_allows_later_retry(
                     },
                     "currencyIsoCode": "EUR",
                     "currencySymbol": "€",
-                    "currentAccountId": "ACC-A",
+                    "currentAccountId": UNIQUE_ACC,
                     "lightstreamerEndpoint": "https://ls.example.invalid",
                     "accounts": [
-                        {"accountId": "ACC-A", "accountName": "A", "preferred": true, "accountType": "CFD"}
+                        {"accountId": UNIQUE_ACC, "accountName": "FailShare", "preferred": true, "accountType": "CFD"}
                     ],
                     "clientId": "CLIENT",
                     "timezoneOffset": 0,
@@ -2532,6 +2554,7 @@ async fn test_concurrent_401_failed_login_shares_failure_and_allows_later_retry(
         .and(path("/session"))
         .respond_with(FlakyLogin {
             count: Arc::clone(&login_count),
+            gate: Arc::clone(&gate),
         })
         .mount(&server)
         .await;
@@ -2539,9 +2562,9 @@ async fn test_concurrent_401_failed_login_shares_failure_and_allows_later_retry(
     Mock::given(method("GET"))
         .and(path("/positions"))
         .and(header("X-SECURITY-TOKEN", "XST-1"))
-        .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
-            "errorCode": "error.security.client-token-invalid"
-        })))
+        .respond_with(Counting401 {
+            gate: Arc::clone(&gate),
+        })
         .mount(&server)
         .await;
     Mock::given(method("GET"))
@@ -2553,7 +2576,7 @@ async fn test_concurrent_401_failed_login_shares_failure_and_allows_later_retry(
 
     let mut cfg = pool_config_burst(&server.uri(), "key-v2-fail-share", 50, 1, 50);
     cfg.api_version = Some(2);
-    cfg.credentials.account_id = "ACC-A".to_string();
+    cfg.credentials.account_id = UNIQUE_ACC.to_string();
     let client = Arc::new(HttpClient::new_lazy(cfg).expect("client builds"));
 
     // Login #1 succeeds with XST-1.
@@ -2561,7 +2584,8 @@ async fn test_concurrent_401_failed_login_shares_failure_and_allows_later_retry(
     assert_eq!(sess.x_security_token.as_deref(), Some("XST-1"));
     assert_eq!(login_count.load(Ordering::SeqCst), 1);
 
-    // 5 concurrent 401s hit login #2 (which fails). All 5 must fail and share
+    // 5 concurrent 401s hit login #2 (which returns 401 -> AppError::Unauthorized).
+    // All 5 must receive the exact `AppError::Unauthorized` variant and share
     // that single failed login (total logins == 2, not 6).
     let mut handles = Vec::new();
     for _ in 0..5 {
@@ -2571,9 +2595,10 @@ async fn test_concurrent_401_failed_login_shares_failure_and_allows_later_retry(
         }));
     }
     for h in handles {
+        let res = h.await.expect("task joined");
         assert!(
-            h.await.expect("task joined").is_err(),
-            "all concurrent waiters must observe the shared login failure"
+            matches!(res, Err(AppError::Unauthorized)),
+            "all concurrent waiters must observe the exact AppError::Unauthorized variant, got {res:?}"
         );
     }
     assert_eq!(
