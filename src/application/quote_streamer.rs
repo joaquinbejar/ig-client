@@ -257,6 +257,11 @@ struct Session {
     /// `SessionEvent::Connected(Continuity::Replaced)` *before* acquiring
     /// `state.lock()`). Tags both `activated_gen` and published quotes.
     session_gen: Arc<AtomicU64>,
+    /// Watch channel notified *after* `on_session_connected` + `connected = true`
+    /// on `Continuity::Replaced`, so any lone `quote()` caller waiting on an
+    /// older-generation receiver wakes up and reacquires a fresh subscription
+    /// within its original deadline.
+    gen_watch: watch::Receiver<u64>,
     /// Incremented whenever `SessionEvent::RequestOutcomeUncertain` is
     /// observed on this session.
     uncertain_epoch: Arc<AtomicU64>,
@@ -272,6 +277,10 @@ struct RecoveryState {
 
 /// In-flight retirement of a stale unactivated subscription.
 struct RetirementHandle {
+    /// Session generation in which this retirement was issued. Any retirement
+    /// from an older generation is obsolete after `Continuity::Replaced` and
+    /// must never block the EPIC on the new session.
+    issued_gen: u64,
     done_rx: watch::Receiver<RetirementOutcome>,
     task: JoinHandle<()>,
 }
@@ -346,10 +355,12 @@ impl StreamerState {
         if replaced {
             self.recovery_attempts.clear();
             self.blocked_epics.clear();
-            // Any timed-out retirement still draining an old-session
-            // unsubscribe is obsolete once the server replaced the session.
+            // Every retirement issued on an earlier session generation is
+            // obsolete once the server replaced the session; abort and drop
+            // them so a previous failure or late completion can never block
+            // the EPIC on the new session.
             self.retiring.retain(|_, handle| {
-                if *handle.done_rx.borrow() == RetirementOutcome::Failed {
+                if handle.issued_gen < current_gen {
                     handle.task.abort();
                     false
                 } else {
@@ -369,22 +380,23 @@ impl StreamerState {
     /// all EPICs so cancelled callers moving to other EPICs cannot accumulate
     /// handles indefinitely.
     ///
-    /// A timed-out retirement (`Failed`) whose background unsubscribe is still
-    /// draining stays in `retiring` so callers fail fast without overlapping
-    /// until the delete finishes and flips the outcome to `Completed`. If a
-    /// retirement task exits without completing (e.g. panicked), the EPIC is
-    /// recorded in `blocked_epics` until the session is replaced or reopened.
-    fn reap_finished_retirements(&mut self) {
+    /// Obsolete retirements from an earlier session generation (`issued_gen <
+    /// current_gen`) are aborted and dropped without touching `blocked_epics`.
+    /// For current-generation retirements, `task.is_finished()` is sampled
+    /// *before* reading `done_rx` so a task that sends `Completed` and exits
+    /// concurrently can never be misread as `Pending` + finished.
+    fn reap_finished_retirements(&mut self, current_gen: u64) {
         let blocked = &mut self.blocked_epics;
         self.retiring.retain(|epic, handle| {
+            if handle.issued_gen < current_gen {
+                handle.task.abort();
+                return false;
+            }
+            let finished = handle.task.is_finished();
             let outcome = *handle.done_rx.borrow();
             match outcome {
                 RetirementOutcome::Completed => false,
-                RetirementOutcome::Pending | RetirementOutcome::Failed
-                    if !handle.task.is_finished() =>
-                {
-                    true
-                }
+                RetirementOutcome::Pending | RetirementOutcome::Failed if !finished => true,
                 RetirementOutcome::Pending | RetirementOutcome::Failed => {
                     blocked.insert(epic.clone());
                     false
@@ -432,7 +444,7 @@ impl StreamerState {
         now: Instant,
         current_gen: u64,
     ) -> Vec<Entry> {
-        self.reap_finished_retirements();
+        self.reap_finished_retirements(current_gen);
         let mut evicted = Vec::new();
         while self.entries.len() >= capacity {
             let Some(victim) =
@@ -471,7 +483,7 @@ impl StreamerState {
     ) -> Result<EntryAction, AppError> {
         // Reap completed or panicked retirements across ALL EPICs so cancelled
         // callers rotating across EPICs cannot leak handles or spin.
-        self.reap_finished_retirements();
+        self.reap_finished_retirements(current_gen);
 
         // If a previous retirement failed on this session (e.g. stalled
         // unsubscribe dispatch), refuse to open an overlapping subscription
@@ -786,6 +798,71 @@ pub struct QuoteStreamer {
     inner: Arc<Inner>,
 }
 
+/// Outcome of a single wait step in [`wait_quote_with_reacquire`].
+enum QuoteWaitStep {
+    Quote(Result<TaggedQuote, watch::error::RecvError>),
+    GenAdvanced(bool),
+}
+
+/// Waits for a quote for `epic` up to `wait`, transparently reacquiring the
+/// subscription via `acquire` if `Continuity::Replaced` advances `session_gen`
+/// while a lone caller is waiting.
+async fn wait_quote_with_reacquire<F, Fut>(
+    wait: Duration,
+    mut acquire: F,
+) -> Result<Option<StreamQuote>, AppError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<
+            Output = Result<
+                (
+                    watch::Receiver<TaggedQuote>,
+                    Arc<AtomicU64>,
+                    watch::Receiver<u64>,
+                ),
+                AppError,
+            >,
+        >,
+{
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let (mut latest, session_gen, mut gen_watch) = acquire().await?;
+        let min_gen = session_gen.load(Ordering::Acquire);
+        if let Some(quote) = current_quote_for_gen(&latest, min_gen) {
+            return Ok(Some(quote));
+        }
+        let step = tokio::time::timeout_at(deadline, async {
+            let wait_quote = latest.wait_for(|opt| {
+                let required_gen = session_gen.load(Ordering::Acquire);
+                opt.as_ref().is_some_and(|(g, _)| *g >= required_gen)
+            });
+            let wait_gen = gen_watch.wait_for(|&g| g > min_gen);
+            tokio::select! {
+                res = wait_quote => QuoteWaitStep::Quote(res.map(|v| v.clone())),
+                res = wait_gen => QuoteWaitStep::GenAdvanced(res.is_ok()),
+            }
+        })
+        .await;
+        match step {
+            Ok(QuoteWaitStep::Quote(Ok(val))) => {
+                let required_gen = session_gen.load(Ordering::Acquire);
+                if let Some((_, q)) = val.as_ref().filter(|(g, _)| *g >= required_gen) {
+                    return Ok(Some(q.clone()));
+                }
+                // Generation advanced right as the quote arrived; reacquire
+                // within the original deadline.
+            }
+            Ok(QuoteWaitStep::GenAdvanced(true)) => {
+                // Session was replaced while waiting: loop to retire the old
+                // generation stream and subscribe afresh within `deadline`.
+            }
+            Ok(QuoteWaitStep::Quote(Err(_)) | QuoteWaitStep::GenAdvanced(false)) | Err(_) => {
+                return Ok(None);
+            }
+        }
+    }
+}
+
 impl QuoteStreamer {
     /// A streamer over `client`'s session, holding at most `capacity`
     /// instruments at once. Nothing is opened until the first quote is
@@ -831,38 +908,22 @@ impl QuoteStreamer {
     /// or the subscription cannot be sent, and [`AppError::InvalidInput`] for
     /// an EPIC Lightstreamer rejects as an item name.
     pub async fn quote(&self, epic: &str, wait: Duration) -> Result<Option<StreamQuote>, AppError> {
-        let (mut latest, session_gen) = self.subscription(epic).await?;
-        let min_gen = session_gen.load(Ordering::Acquire);
-        if let Some(quote) = current_quote_for_gen(&latest, min_gen) {
-            return Ok(Some(quote));
-        }
-        let arrived = tokio::time::timeout(
-            wait,
-            latest.wait_for(|opt| {
-                let required_gen = session_gen.load(Ordering::Acquire);
-                opt.as_ref().is_some_and(|(g, _)| *g >= required_gen)
-            }),
-        )
-        .await;
-        Ok(match arrived {
-            Ok(Ok(val)) => {
-                let required_gen = session_gen.load(Ordering::Acquire);
-                val.as_ref()
-                    .filter(|(g, _)| *g >= required_gen)
-                    .map(|(_, q)| q.clone())
-            }
-            // The subscription ended (refused, or the session closed) or the
-            // snapshot is late: either way there is no quote to give.
-            Ok(Err(_)) | Err(_) => None,
-        })
+        wait_quote_with_reacquire(wait, || self.subscription(epic)).await
     }
 
-    /// The receiver of `epic`'s quotes and its session generation counter,
-    /// subscribing when needed.
+    /// The receiver of `epic`'s quotes, its session generation counter, and
+    /// the generation-change watch receiver, subscribing when needed.
     async fn subscription(
         &self,
         epic: &str,
-    ) -> Result<(watch::Receiver<TaggedQuote>, Arc<AtomicU64>), AppError> {
+    ) -> Result<
+        (
+            watch::Receiver<TaggedQuote>,
+            Arc<AtomicU64>,
+            watch::Receiver<u64>,
+        ),
+        AppError,
+    > {
         loop {
             let mut wait_retirement = None;
             let result = {
@@ -902,6 +963,7 @@ impl QuoteStreamer {
                     session_connected,
                     session_client,
                     gen_arc,
+                    gen_watch,
                 ) = match &guard.session {
                     State::Open(session) => (
                         session.session_gen.load(Ordering::Acquire),
@@ -909,6 +971,7 @@ impl QuoteStreamer {
                         session.connected.load(Ordering::Acquire),
                         Arc::clone(&session.client),
                         Arc::clone(&session.session_gen),
+                        session.gen_watch.clone(),
                     ),
                     _ => {
                         return Err(AppError::WebSocketError(
@@ -928,7 +991,7 @@ impl QuoteStreamer {
                     current_uncertain_epoch,
                     session_connected,
                 )? {
-                    EntryAction::Reuse(rx) => Some((rx, gen_arc)),
+                    EntryAction::Reuse(rx) => Some((rx, gen_arc, gen_watch)),
                     EntryAction::WaitRetirement(done_rx) => {
                         wait_retirement = Some(done_rx);
                         None
@@ -959,6 +1022,7 @@ impl QuoteStreamer {
                         guard.retiring.insert(
                             epic.to_string(),
                             RetirementHandle {
+                                issued_gen: current_gen,
                                 done_rx: done_rx.clone(),
                                 task,
                             },
@@ -1035,7 +1099,7 @@ impl QuoteStreamer {
                             subscribed = guard.entries.len(),
                             "quote subscription added"
                         );
-                        Some((rx, gen_arc))
+                        Some((rx, gen_arc, gen_watch))
                     }
                 }
             };
@@ -1078,6 +1142,7 @@ impl QuoteStreamer {
         let (alive_tx, alive) = watch::channel(true);
         let connected = Arc::new(AtomicBool::new(true));
         let session_gen = Arc::new(AtomicU64::new(1));
+        let (gen_watch_tx, gen_watch) = watch::channel(1u64);
         let uncertain_epoch = Arc::new(AtomicU64::new(0));
         let events_connected = Arc::clone(&connected);
         let events_gen = Arc::clone(&session_gen);
@@ -1136,6 +1201,9 @@ impl QuoteStreamer {
                                     epoch,
                                 );
                                 events_connected.store(true, Ordering::Release);
+                                if replaced {
+                                    let _ = gen_watch_tx.send(current_gen);
+                                }
                             }
                         }
                     }
@@ -1175,6 +1243,7 @@ impl QuoteStreamer {
             alive,
             connected,
             session_gen,
+            gen_watch,
             uncertain_epoch,
         })
     }
@@ -2077,6 +2146,7 @@ mod tests {
                         guard.retiring.insert(
                             epic.to_string(),
                             RetirementHandle {
+                                issued_gen: 1,
                                 done_rx: done_rx.clone(),
                                 task,
                             },
@@ -2199,6 +2269,7 @@ mod tests {
         state.retiring.insert(
             epic.to_string(),
             RetirementHandle {
+                issued_gen: 1,
                 done_rx: done_rx.clone(),
                 task,
             },
@@ -2283,6 +2354,7 @@ mod tests {
         state.retiring.insert(
             epic2.to_string(),
             RetirementHandle {
+                issued_gen: 1,
                 done_rx: done_rx2.clone(),
                 task: task2,
             },
@@ -2293,11 +2365,167 @@ mod tests {
         )
         .await
         .expect("second retirement hits deadline");
+        // Replace session BEFORE any cleanup/lookup runs: the obsolete gen-1
+        // retirement (whether still draining or already exited) must be dropped
+        // and must NOT block `epic2` on gen 2.
         state.on_session_connected(2, true, base + timeout * 3, 1);
+        assert!(state.retiring.is_empty());
+        assert!(state.blocked_epics.is_empty());
         let replaced_unblocked = state
             .plan_entry_action(epic2, base + timeout * 3, timeout, cooldown, 4, 2, 1, true)
             .expect("replaced session must abort and unblock permanently stalled retirement");
         assert!(matches!(replaced_unblocked, EntryAction::Subscribe));
+
+        // Even if `reap_finished_retirements(2)` encounters a gen-1 Failed
+        // handle directly (before `on_session_connected` ran), `issued_gen < 2`
+        // ignores the obsolete failure and never blocks the EPIC on gen 2.
+        let (old_tx, old_rx) = watch::channel(RetirementOutcome::Failed);
+        drop(old_tx);
+        let exited = tokio::spawn(async {});
+        let _ = tokio::time::sleep(Duration::from_millis(10)).await;
+        state.retiring.insert(
+            epic2.to_string(),
+            RetirementHandle {
+                issued_gen: 1,
+                done_rx: old_rx,
+                task: exited,
+            },
+        );
+        let next_gen_action = state
+            .plan_entry_action(epic2, base + timeout * 3, timeout, cooldown, 4, 2, 1, true)
+            .expect("obsolete gen-1 failure must never block gen-2 lookup");
+        assert!(matches!(next_gen_action, EntryAction::Subscribe));
+        assert!(!state.blocked_epics.contains(epic2));
+    }
+
+    /// Regression for #157: reaping checks `task.is_finished()` BEFORE reading
+    /// `done_rx` so a retirement task that publishes `Completed` and exits
+    /// right as cleanup runs is never misclassified as `Pending` + finished.
+    #[tokio::test]
+    async fn test_reap_completed_retirement_racing_cleanup_never_blocks_epic() {
+        let epic = "IX.D.RACE.REAP.IP";
+        let timeout = Duration::from_secs(5);
+        let cooldown = Duration::from_secs(30);
+        let mut state = new_test_state();
+        let base = Instant::now();
+
+        for _ in 0..32 {
+            let (tx, rx) = watch::channel(RetirementOutcome::Pending);
+            let task = tokio::spawn(async move {
+                let _ = tx.send(RetirementOutcome::Completed);
+            });
+            state.retiring.insert(
+                epic.to_string(),
+                RetirementHandle {
+                    issued_gen: 1,
+                    done_rx: rx,
+                    task,
+                },
+            );
+            // Yield/spin until reaped, racing completion against cleanup.
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    state.reap_finished_retirements(1);
+                    if !state.retiring.contains_key(epic) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("completed retirement reaped promptly");
+            assert!(
+                !state.blocked_epics.contains(epic),
+                "completed retirement racing cleanup must never block the EPIC"
+            );
+            let next = state
+                .plan_entry_action(epic, base + timeout, timeout, cooldown, 4, 1, 1, true)
+                .expect("EPIC stays unblocked");
+            assert!(matches!(next, EntryAction::Subscribe));
+        }
+    }
+
+    /// Regression for #157: a single pending `quote()` caller waiting on a
+    /// gen-1 receiver across `Continuity::Replaced` (with NO second caller)
+    /// wakes up on `gen_watch`, reacquires a fresh gen-2 subscription within
+    /// its original deadline, and receives the gen-2 snapshot.
+    #[tokio::test]
+    async fn test_lone_pending_quote_reacquires_and_receives_snapshot_across_session_replacement() {
+        let epic = "IX.D.LONE.REPLACE.IP";
+        let session_gen = Arc::new(AtomicU64::new(1));
+        let (gen_watch_tx, gen_watch_rx) = watch::channel(1u64);
+        let (q1_tx, q1_rx) = watch::channel::<TaggedQuote>(None);
+        let (q2_tx, q2_rx) = watch::channel::<TaggedQuote>(None);
+        let acquire_calls = Arc::new(AtomicU64::new(0));
+
+        let gen_for_caller = Arc::clone(&session_gen);
+        let calls_for_caller = Arc::clone(&acquire_calls);
+        let gen_watch_for_caller = gen_watch_rx.clone();
+        let caller = tokio::spawn(async move {
+            wait_quote_with_reacquire(Duration::from_secs(2), move || {
+                let gen_arc = Arc::clone(&gen_for_caller);
+                let gw = gen_watch_for_caller.clone();
+                let call_idx = calls_for_caller.fetch_add(1, Ordering::SeqCst);
+                let rx = if call_idx == 0 {
+                    q1_rx.clone()
+                } else {
+                    q2_rx.clone()
+                };
+                async move { Ok((rx, gen_arc, gw)) }
+            })
+            .await
+        });
+
+        // Wait until the lone caller has acquired the gen-1 receiver and is
+        // parked waiting for a quote.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while acquire_calls.load(Ordering::SeqCst) < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("lone caller acquired gen-1 receiver");
+
+        // Simulate `Continuity::Replaced`: advance `session_gen` to 2, notify
+        // `gen_watch_tx`, and send a stale gen-1 quote on `q1_tx` plus a fresh
+        // gen-2 snapshot on `q2_tx` — with NO second caller.
+        let gen2 = session_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = q1_tx.send(Some((
+            1,
+            StreamQuote {
+                epic: epic.to_string(),
+                bid: Some(100.0),
+                offer: Some(101.0),
+                dealing_flag: Some("DEAL".to_string()),
+                timestamp: Some(1),
+                received_at: Utc::now(),
+            },
+        )));
+        let _ = gen_watch_tx.send(gen2);
+        let _ = q2_tx.send(Some((
+            gen2,
+            StreamQuote {
+                epic: epic.to_string(),
+                bid: Some(200.0),
+                offer: Some(201.0),
+                dealing_flag: Some("DEAL".to_string()),
+                timestamp: Some(2),
+                received_at: Utc::now(),
+            },
+        )));
+
+        let quote = tokio::time::timeout(Duration::from_secs(1), caller)
+            .await
+            .expect("lone caller finishes well within original deadline")
+            .expect("caller task joined")
+            .expect("quote succeeded")
+            .expect("fresh gen-2 snapshot received");
+        assert_eq!(quote.bid, Some(200.0));
+        assert_eq!(
+            acquire_calls.load(Ordering::SeqCst),
+            2,
+            "lone caller must reacquire subscription after session replacement"
+        );
     }
 
     /// Regression for #157: after an outage longer than `activation_timeout`,
@@ -2415,6 +2643,7 @@ mod tests {
         state.retiring.insert(
             epic.to_string(),
             RetirementHandle {
+                issued_gen: 1,
                 done_rx: done_rx.clone(),
                 task,
             },
@@ -2477,6 +2706,7 @@ mod tests {
             state.retiring.insert(
                 epic,
                 RetirementHandle {
+                    issued_gen: 1,
                     done_rx: done_rx.clone(),
                     task,
                 },
@@ -2492,6 +2722,7 @@ mod tests {
         state.retiring.insert(
             "IX.D.PANICKED.IP".to_string(),
             RetirementHandle {
+                issued_gen: 1,
                 done_rx: pending_rx,
                 task: exited_task,
             },
