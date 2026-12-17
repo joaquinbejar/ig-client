@@ -20,6 +20,7 @@ use crate::error::{AppError, AuthError};
 pub(crate) use crate::model::auth::{SecurityHeaders, SessionResponse};
 use crate::model::retry::RetryConfig;
 use reqwest::{Client, Method};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{Mutex, RwLock, watch};
@@ -133,6 +134,7 @@ enum SharedRefreshError {
     BadCredentials,
     MissingSessionToken(String),
     Unexpected(reqwest::StatusCode),
+    Transport(String),
     InvalidInput(String),
     Deserialization(String),
     Other(String),
@@ -154,6 +156,10 @@ impl SharedRefreshError {
             AppError::Unexpected(code) | AppError::Auth(AuthError::Unexpected(code)) => {
                 Self::Unexpected(*code)
             }
+            AppError::Network(e) | AppError::Auth(AuthError::Network(e)) => {
+                Self::Transport(e.to_string())
+            }
+            AppError::Io(e) | AppError::Auth(AuthError::Io(e)) => Self::Transport(e.to_string()),
             AppError::InvalidInput(msg) => Self::InvalidInput(msg.clone()),
             AppError::Deserialization(msg) => Self::Deserialization(msg.clone()),
             other => Self::Other(other.to_string()),
@@ -170,6 +176,7 @@ impl SharedRefreshError {
             Self::BadCredentials => AppError::Auth(AuthError::BadCredentials),
             Self::MissingSessionToken(h) => AppError::Auth(AuthError::MissingSessionToken(h)),
             Self::Unexpected(code) => AppError::Unexpected(code),
+            Self::Transport(msg) => AppError::Io(std::io::Error::other(msg)),
             Self::InvalidInput(msg) => AppError::InvalidInput(msg),
             Self::Deserialization(msg) => AppError::Deserialization(msg),
             Self::Other(msg) => AppError::Auth(AuthError::Other(msg)),
@@ -177,11 +184,14 @@ impl SharedRefreshError {
     }
 }
 
-type InFlightRefreshSlot = StdMutex<
-    Option<(
+type InFlightRefreshMap = StdMutex<
+    HashMap<
         u64,
-        watch::Receiver<Option<Result<Session, SharedRefreshError>>>,
-    )>,
+        (
+            u64,
+            watch::Receiver<Option<Result<Session, SharedRefreshError>>>,
+        ),
+    >,
 >;
 
 /// Authentication manager for IG Markets API
@@ -203,12 +213,12 @@ pub struct Auth {
     /// Used by `force_refresh_if_unchanged` to collapse concurrent 401 refreshes
     /// for the same invalidated session into a single re-authentication.
     session_generation: AtomicU64,
-    /// Single-flight slot for in-flight reactive 401 refreshes keyed by the
-    /// `failed_generation` that triggered the refresh. Queued callers waiting
-    /// on the same rejected token share both success and failure results, while
-    /// the slot is cleared on completion (or cancellation) so a later
-    /// independent request can retry cleanly.
-    inflight_force_refresh: InFlightRefreshSlot,
+    /// Single-flight map for in-flight reactive 401 refreshes keyed by the
+    /// `failed_generation` that triggered the refresh. Each entry carries a
+    /// unique `flight_id` so overlapping generations never clobber each other
+    /// and a guard only clears its own flight.
+    inflight_force_refresh: InFlightRefreshMap,
+    next_flight_id: AtomicU64,
     /// Effective trading account for this `Auth`. Initialized from
     /// `config.credentials.account_id` and updated on account switches so
     /// subsequent re-authentications preserve the selected account.
@@ -290,7 +300,8 @@ impl Auth {
             session: Arc::new(RwLock::new(None)),
             auth_lock: Arc::new(Mutex::new(())),
             session_generation: AtomicU64::new(0),
-            inflight_force_refresh: StdMutex::new(None),
+            inflight_force_refresh: StdMutex::new(HashMap::new()),
+            next_flight_id: AtomicU64::new(1),
             selected_account: Arc::new(StdMutex::new(initial_account)),
             rate_limiter,
             account_limiter: None,
@@ -831,19 +842,14 @@ impl Auth {
     ) -> Result<Session, AppError> {
         loop {
             // Fast path: join an already in-flight refresh for the same
-            // `failed_generation`, or register ourselves as the leader.
+            // `failed_generation`, or register ourselves as the leader for this
+            // generation without clobbering flights for other generations.
             let follower_rx = {
-                let slot = match self.inflight_force_refresh.lock() {
+                let map = match self.inflight_force_refresh.lock() {
                     Ok(g) => g,
                     Err(poisoned) => poisoned.into_inner(),
                 };
-                if let Some((inflight_gen, rx)) = slot.as_ref()
-                    && *inflight_gen == failed_generation
-                {
-                    Some(rx.clone())
-                } else {
-                    None
-                }
+                map.get(&failed_generation).map(|(_, rx)| rx.clone())
             };
 
             if let Some(mut rx) = follower_rx {
@@ -861,47 +867,50 @@ impl Auth {
                 }
             }
 
-            let tx_opt = {
-                let mut slot = match self.inflight_force_refresh.lock() {
+            let leader_entry = {
+                let mut map = match self.inflight_force_refresh.lock() {
                     Ok(g) => g,
                     Err(poisoned) => poisoned.into_inner(),
                 };
-                if let Some((inflight_gen, _)) = slot.as_ref()
-                    && *inflight_gen == failed_generation
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    map.entry(failed_generation)
                 {
-                    None
-                } else {
+                    let flight_id = self.next_flight_id.fetch_add(1, Ordering::Relaxed);
                     let (tx, rx) = watch::channel(None);
-                    *slot = Some((failed_generation, rx));
-                    Some(tx)
+                    entry.insert((flight_id, rx));
+                    Some((flight_id, tx))
+                } else {
+                    None
                 }
             };
 
-            let Some(tx) = tx_opt else {
+            let Some((flight_id, tx)) = leader_entry else {
                 continue;
             };
 
             struct ClearInFlightOnDrop<'a> {
-                slot: &'a InFlightRefreshSlot,
+                map: &'a InFlightRefreshMap,
                 failed_generation: u64,
+                flight_id: u64,
             }
             impl Drop for ClearInFlightOnDrop<'_> {
                 fn drop(&mut self) {
-                    let mut guard = match self.slot.lock() {
+                    let mut guard = match self.map.lock() {
                         Ok(g) => g,
                         Err(poisoned) => poisoned.into_inner(),
                     };
                     if guard
-                        .as_ref()
-                        .is_some_and(|(g, _)| *g == self.failed_generation)
+                        .get(&self.failed_generation)
+                        .is_some_and(|(id, _)| *id == self.flight_id)
                     {
-                        *guard = None;
+                        guard.remove(&self.failed_generation);
                     }
                 }
             }
             let _clear_guard = ClearInFlightOnDrop {
-                slot: &self.inflight_force_refresh,
+                map: &self.inflight_force_refresh,
                 failed_generation,
+                flight_id,
             };
 
             let _guard = self.auth_lock.lock().await;

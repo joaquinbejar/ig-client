@@ -2173,4 +2173,220 @@ mod tests {
             "the key returns to the pool once it refills"
         );
     }
+
+    fn high_burst_test_client(
+        base_url: &str,
+        api_key: &str,
+        account_id: &str,
+    ) -> Arc<super::HttpClient> {
+        let mut cfg = Config::from_credentials(Credentials::new(
+            "user".into(),
+            "pass".into(),
+            account_id.into(),
+            api_key.into(),
+        ));
+        cfg.rest_api.base_url = base_url.to_string();
+        cfg.api_version = Some(2);
+        cfg.rate_limiter = super::RateLimiterConfig {
+            max_requests: 500,
+            period_seconds: 1,
+            burst_size: 500,
+        };
+        let account_limiter = RateLimiter::new(&cfg.rate_limiter);
+        Arc::new(
+            super::HttpClient::new_lazy_with_test_account_limiter(cfg, account_limiter)
+                .expect("test client builds"),
+        )
+    }
+
+    fn v2_session_json(account_id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "accountType": "CFD",
+            "accountInfo": {
+                "balance": 0.0,
+                "deposit": 0.0,
+                "profitLoss": 0.0,
+                "available": 0.0
+            },
+            "currencyIsoCode": "EUR",
+            "currencySymbol": "€",
+            "currentAccountId": account_id,
+            "lightstreamerEndpoint": "https://ls.example.invalid",
+            "accounts": [
+                {"accountId": account_id, "accountName": "Test", "preferred": true, "accountType": "CFD"}
+            ],
+            "clientId": "CLIENT",
+            "timezoneOffset": 0,
+            "hasActiveDemoAccounts": true,
+            "hasActiveLiveAccounts": false,
+            "trailingStopsEnabled": false,
+            "reroutingEnvironment": null,
+            "dealingEnabled": true
+        })
+    }
+
+    /// Regression for #127: simultaneous 401 responses followed by a failed
+    /// login share the single failed login (preserving the typed error variant)
+    /// across all queued callers, while allowing a later independent retry.
+    #[tokio::test]
+    async fn test_concurrent_401_failed_login_shares_typed_error_and_allows_retry() {
+        use super::AppError;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        #[derive(Debug, serde::Deserialize)]
+        struct OkBody {
+            #[allow(dead_code)]
+            ok: bool,
+        }
+
+        const ACC: &str = "ACC-FAIL-SHARE-UNIT";
+        let server = MockServer::start().await;
+        let login_count = Arc::new(AtomicUsize::new(0));
+
+        struct FlakyLogin {
+            count: Arc<AtomicUsize>,
+        }
+        impl wiremock::Respond for FlakyLogin {
+            fn respond(&self, _request: &wiremock::Request) -> ResponseTemplate {
+                let n = self.count.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 2 {
+                    return ResponseTemplate::new(401)
+                        .set_delay(Duration::from_millis(400))
+                        .set_body_json(serde_json::json!({
+                            "errorCode": "error.security.invalid-details"
+                        }));
+                }
+                ResponseTemplate::new(200)
+                    .insert_header("CST", format!("CST-{n}"))
+                    .insert_header("X-SECURITY-TOKEN", format!("XST-{n}"))
+                    .set_body_json(v2_session_json(ACC))
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/session"))
+            .respond_with(FlakyLogin {
+                count: Arc::clone(&login_count),
+            })
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/positions"))
+            .and(header("X-SECURITY-TOKEN", "XST-1"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "errorCode": "error.security.client-token-invalid"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/positions"))
+            .and(header("X-SECURITY-TOKEN", "XST-3"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
+            .mount(&server)
+            .await;
+
+        let client = high_burst_test_client(&server.uri(), "key-fail-share", ACC);
+
+        // Login #1 -> XST-1.
+        let sess = client.get_session().await.expect("initial login");
+        assert_eq!(sess.x_security_token.as_deref(), Some("XST-1"));
+        assert_eq!(login_count.load(Ordering::SeqCst), 1);
+
+        // 5 concurrent 401s hit login #2 (delayed 400ms, returns 401).
+        let mut handles = Vec::new();
+        for _ in 0..5 {
+            let c = Arc::clone(&client);
+            handles.push(tokio::spawn(async move {
+                c.get::<OkBody>("/positions", Some(2)).await
+            }));
+        }
+        for h in handles {
+            let res = h.await.expect("task joined");
+            assert!(
+                matches!(res, Err(AppError::Unauthorized)),
+                "every waiter must observe AppError::Unauthorized, got {res:?}"
+            );
+        }
+        assert_eq!(
+            login_count.load(Ordering::SeqCst),
+            2,
+            "all 5 concurrent 401s must share a single failed login"
+        );
+
+        // Later independent call retries cleanly (login #3 -> XST-3).
+        let later = client.get::<OkBody>("/positions", Some(2)).await;
+        assert!(later.is_ok(), "independent retry should succeed: {later:?}");
+        assert_eq!(login_count.load(Ordering::SeqCst), 3);
+    }
+
+    /// Regression for #127: overlapping failed generations do not clobber each
+    /// other's single-flight entry, and a truncated login response preserves a
+    /// transport error category (`Network` or `Io`) for both leader and waiters.
+    #[tokio::test]
+    async fn test_truncated_login_preserves_transport_error_and_per_gen_isolation() {
+        use super::AppError;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+
+        // Serve a truncated HTTP/1.1 response (Content-Length: 500, closes after 5 bytes)
+        // after a small delay so concurrent callers join the same flight.
+        let server_task = tokio::spawn(async move {
+            let mut served = 0usize;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                served += 1;
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nCST: C1\r\nX-SECURITY-TOKEN: X1\r\nContent-Length: 500\r\n\r\n{\"acc",
+                        )
+                        .await;
+                    let _ = sock.shutdown().await;
+                });
+                if served >= 2 {
+                    break;
+                }
+            }
+        });
+
+        let client = high_burst_test_client(&format!("http://{addr}"), "key-trunc", "ACC-TRUNC");
+        let auth = Arc::clone(client.primary_auth());
+
+        // Spawn two callers for generation 2 and one delayed caller for generation 1
+        // concurrently: generation 1 must not clobber generation 2's flight, and
+        // both generation 2 callers must receive a transport error (Network/Io),
+        // never AuthError::Other.
+        let a1 = Arc::clone(&auth);
+        let a2 = Arc::clone(&auth);
+        let a_old = Arc::clone(&auth);
+        let h1 = tokio::spawn(async move { a1.force_refresh_if_unchanged(2).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let h_old = tokio::spawn(async move { a_old.force_refresh_if_unchanged(1).await });
+        let h2 = tokio::spawn(async move { a2.force_refresh_if_unchanged(2).await });
+
+        let r1 = h1.await.expect("h1 joined");
+        let r2 = h2.await.expect("h2 joined");
+        let r_old = h_old.await.expect("h_old joined");
+
+        for (label, res) in [
+            ("leader-gen2", r1),
+            ("waiter-gen2", r2),
+            ("delayed-gen1", r_old),
+        ] {
+            assert!(
+                matches!(res, Err(AppError::Network(_) | AppError::Io(_))),
+                "{label} must preserve transport error category, got {res:?}"
+            );
+        }
+
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    }
 }
