@@ -101,6 +101,135 @@ struct OptionSummaryContext {
     market_subtype: Option<String>,
 }
 
+/// Maximum page requests for paginated history endpoints (`history/transactions`
+/// and `indicativecostsandcharges/history`). Reaching or exceeding this bound
+/// returns an error instead of looping unboundedly.
+const MAX_HISTORY_PAGES: u32 = 1_000;
+
+/// Constructs a contextual error for a 1-based history traversal that cannot
+/// complete.
+#[cold]
+#[must_use]
+fn history_pagination_error(endpoint: &str, page_number: u32, reason: &str) -> AppError {
+    AppError::HistoryPagination {
+        endpoint: endpoint.to_owned(),
+        page_number,
+        reason: reason.to_owned(),
+    }
+}
+
+/// Builds a relative request path with RFC-3986 percent-encoded path segments
+/// and URL-encoded query parameters.
+///
+/// Rejects `.` and `..` segments before dispatch so `Url::path_segments_mut`
+/// cannot silently normalize or drop them.
+#[must_use = "path encoding errors must be handled"]
+fn build_encoded_path(segments: &[&str], query: &[(&str, &str)]) -> Result<String, AppError> {
+    let mut url = reqwest::Url::parse("http://localhost/").map_err(|err| {
+        AppError::InvalidInput(format!("failed to initialize request URL: {err}"))
+    })?;
+    {
+        let mut path_segments = url
+            .path_segments_mut()
+            .map_err(|()| AppError::InvalidInput("request base URL cannot be a base".to_owned()))?;
+        path_segments.clear();
+        for segment in segments {
+            if *segment == "." || *segment == ".." {
+                return Err(AppError::InvalidInput(format!(
+                    "path segment must not be '.' or '..': {segment}"
+                )));
+            }
+            path_segments.push(segment);
+        }
+    }
+    if !query.is_empty() {
+        let mut pairs = url.query_pairs_mut();
+        for (key, value) in query {
+            pairs.append_pair(key, value);
+        }
+    }
+    let path = url.path().trim_start_matches('/');
+    match url.query() {
+        Some(encoded_query) => Ok(format!("{path}?{encoded_query}")),
+        None => Ok(path.to_owned()),
+    }
+}
+
+/// Validates 1-based pagination metadata returned by history endpoints
+/// (`history/transactions` and `indicativecostsandcharges/history`).
+///
+/// Zero totals are accepted only on an empty first page; any subsequent page
+/// reporting `totalPages == 0` or a changed `totalPages` value is rejected as
+/// `AppError::HistoryPagination`.
+#[must_use = "invalid pagination metadata must stop traversal"]
+fn validate_one_based_page(
+    endpoint: &str,
+    requested_page: u32,
+    returned_page: i64,
+    total_pages: i64,
+    is_empty: bool,
+    expected_total_pages: Option<u32>,
+) -> Result<u32, AppError> {
+    let total_pages_u32 = u32::try_from(total_pages).map_err(|_| {
+        history_pagination_error(endpoint, requested_page, "response totalPages is negative")
+    })?;
+    if total_pages_u32 == 0 {
+        if !is_empty {
+            return Err(history_pagination_error(
+                endpoint,
+                requested_page,
+                "response contains items despite totalPages being zero",
+            ));
+        }
+        if requested_page != 1 || expected_total_pages.is_some() {
+            return Err(history_pagination_error(
+                endpoint,
+                requested_page,
+                "response totalPages became zero after earlier pages advertised more",
+            ));
+        }
+        if returned_page != 0 && returned_page != 1 {
+            return Err(history_pagination_error(
+                endpoint,
+                requested_page,
+                "response pageNumber does not match the requested empty first page",
+            ));
+        }
+        return Ok(0);
+    }
+    if total_pages_u32 > MAX_HISTORY_PAGES {
+        return Err(history_pagination_error(
+            endpoint,
+            requested_page,
+            "response totalPages exceeds safety page limit",
+        ));
+    }
+    if let Some(expected) = expected_total_pages
+        && total_pages_u32 != expected
+    {
+        return Err(history_pagination_error(
+            endpoint,
+            requested_page,
+            "response totalPages changed mid-traversal",
+        ));
+    }
+    if returned_page != i64::from(requested_page) {
+        return Err(history_pagination_error(
+            endpoint,
+            requested_page,
+            "response pageNumber does not match the requested page",
+        ));
+    }
+    if requested_page > total_pages_u32 {
+        return Err(history_pagination_error(
+            endpoint,
+            requested_page,
+            "response pageNumber exceeds totalPages",
+        ));
+    }
+    Ok(total_pages_u32)
+}
+
 /// Constructs a contextual error for a category traversal that cannot complete.
 #[cold]
 #[must_use]
@@ -119,51 +248,56 @@ fn build_category_instruments_path(
     category_id: &str,
     query: &CategoryInstrumentsQuery,
 ) -> Result<String, AppError> {
-    let mut path = format!("categories/{}/instruments", category_id);
-    let mut url = reqwest::Url::parse("http://localhost/").map_err(|err| {
-        AppError::InvalidInput(format!("failed to construct category query URL: {err}"))
-    })?;
-    let mut has_params = false;
-    {
-        let mut pairs = url.query_pairs_mut();
-        if let Some(page) = query.page_number {
-            pairs.append_pair("pageNumber", &page.to_string());
-            has_params = true;
+    let page_str = query.page_number.map(|p| p.to_string());
+    let size_str = match query.page_size {
+        Some(size) if !(1..=1000).contains(&size) => {
+            return Err(AppError::InvalidInput(
+                "pageSize must be between 1 and 1000".to_string(),
+            ));
         }
-        if let Some(size) = query.page_size {
-            if !(1..=1000).contains(&size) {
-                return Err(AppError::InvalidInput(
-                    "pageSize must be between 1 and 1000".to_string(),
-                ));
-            }
-            pairs.append_pair("pageSize", &size.to_string());
-            has_params = true;
-        }
-        if let Some(reference_epic) = query.reference_epic.as_deref() {
-            let trimmed = reference_epic.trim();
+        Some(size) => Some(size.to_string()),
+        None => None,
+    };
+    let reference_epic = match query.reference_epic.as_deref() {
+        Some(val) => {
+            let trimmed = val.trim();
             if trimmed.is_empty() {
                 return Err(AppError::InvalidInput(
                     "referenceEpic must not be empty".to_string(),
                 ));
             }
-            pairs.append_pair("referenceEpic", trimmed);
-            has_params = true;
+            Some(trimmed)
         }
-        if let Some(maturity_type) = query.maturity_type.as_deref() {
-            let trimmed = maturity_type.trim();
+        None => None,
+    };
+    let maturity_type = match query.maturity_type.as_deref() {
+        Some(val) => {
+            let trimmed = val.trim();
             if trimmed.is_empty() {
                 return Err(AppError::InvalidInput(
                     "maturityType must not be empty".to_string(),
                 ));
             }
-            pairs.append_pair("maturityType", trimmed);
-            has_params = true;
+            Some(trimmed)
         }
+        None => None,
+    };
+
+    let mut params: Vec<(&str, &str)> = Vec::new();
+    if let Some(page) = page_str.as_deref() {
+        params.push(("pageNumber", page));
     }
-    if has_params && let Some(encoded_query) = url.query() {
-        path = format!("{path}?{encoded_query}");
+    if let Some(size) = size_str.as_deref() {
+        params.push(("pageSize", size));
     }
-    Ok(path)
+    if let Some(reference_epic) = reference_epic {
+        params.push(("referenceEpic", reference_epic));
+    }
+    if let Some(maturity_type) = maturity_type {
+        params.push(("maturityType", maturity_type));
+    }
+
+    build_encoded_path(&["categories", category_id, "instruments"], &params)
 }
 
 /// Returns `true` when `metadata.totalPages` is present and `page_number` is
@@ -520,7 +654,7 @@ impl Client {
 #[async_trait]
 impl MarketService for Client {
     async fn search_markets(&self, search_term: &str) -> Result<MarketSearchResponse, AppError> {
-        let path = format!("markets?searchTerm={}", search_term);
+        let path = build_encoded_path(&["markets"], &[("searchTerm", search_term)])?;
         info!("Searching markets with term: {}", search_term);
         let result: MarketSearchResponse = self.http_client.get(&path, Some(1)).await?;
         debug!("{} markets found", result.markets.len());
@@ -528,7 +662,7 @@ impl MarketService for Client {
     }
 
     async fn get_market_details(&self, epic: &str) -> Result<MarketDetails, AppError> {
-        let path = format!("markets/{epic}");
+        let path = build_encoded_path(&["markets", epic], &[])?;
         info!("Getting market details: {}", epic);
         // Deserialize straight into the typed DTO: the previous
         // `serde_json::Value` -> `from_value` hop allocated the whole JSON tree
@@ -551,7 +685,7 @@ impl MarketService for Client {
         }
 
         let epics_str = epics.join(",");
-        let path = format!("markets?epics={}", epics_str);
+        let path = build_encoded_path(&["markets"], &[("epics", &epics_str)])?;
         debug!(
             "Getting market details for {} EPICs in a batch",
             epics.len()
@@ -569,10 +703,10 @@ impl MarketService for Client {
         from: &str,
         to: &str,
     ) -> Result<HistoricalPricesResponse, AppError> {
-        let path = format!(
-            "prices/{}?resolution={}&from={}&to={}",
-            epic, resolution, from, to
-        );
+        let path = build_encoded_path(
+            &["prices", epic],
+            &[("resolution", resolution), ("from", from), ("to", to)],
+        )?;
         info!("Getting historical prices for: {}", epic);
         let result: HistoricalPricesResponse = self.http_client.get(&path, Some(3)).await?;
         debug!("Historical prices obtained for: {}", epic);
@@ -586,7 +720,7 @@ impl MarketService for Client {
         start_date: &str,
         end_date: &str,
     ) -> Result<HistoricalPricesResponse, AppError> {
-        let path = format!("prices/{}/{}/{}/{}", epic, resolution, start_date, end_date);
+        let path = build_encoded_path(&["prices", epic, resolution, start_date, end_date], &[])?;
         info!(
             "Getting historical prices for epic: {}, resolution: {}, from: {} to: {}",
             epic, resolution, start_date, end_date
@@ -604,34 +738,31 @@ impl MarketService for Client {
         &self,
         params: &RecentPricesRequest<'_>,
     ) -> Result<HistoricalPricesResponse, AppError> {
-        let mut query_params = Vec::new();
+        let max_str = params.max_points.map(|v| v.to_string());
+        let size_str = params.page_size.map(|v| v.to_string());
+        let num_str = params.page_number.map(|v| v.to_string());
 
+        let mut query_params: Vec<(&str, &str)> = Vec::new();
         if let Some(res) = params.resolution {
-            query_params.push(format!("resolution={}", res));
+            query_params.push(("resolution", res));
         }
         if let Some(f) = params.from {
-            query_params.push(format!("from={}", f));
+            query_params.push(("from", f));
         }
         if let Some(t) = params.to {
-            query_params.push(format!("to={}", t));
+            query_params.push(("to", t));
         }
-        if let Some(max) = params.max_points {
-            query_params.push(format!("max={}", max));
+        if let Some(max) = max_str.as_deref() {
+            query_params.push(("max", max));
         }
-        if let Some(size) = params.page_size {
-            query_params.push(format!("pageSize={}", size));
+        if let Some(size) = size_str.as_deref() {
+            query_params.push(("pageSize", size));
         }
-        if let Some(num) = params.page_number {
-            query_params.push(format!("pageNumber={}", num));
+        if let Some(num) = num_str.as_deref() {
+            query_params.push(("pageNumber", num));
         }
 
-        let query_string = if query_params.is_empty() {
-            String::new()
-        } else {
-            format!("?{}", query_params.join("&"))
-        };
-
-        let path = format!("prices/{}{}", params.epic, query_string);
+        let path = build_encoded_path(&["prices", params.epic], &query_params)?;
         info!("Getting recent prices for epic: {}", params.epic);
         let result: HistoricalPricesResponse = self.http_client.get(&path, Some(3)).await?;
         debug!(
@@ -648,7 +779,8 @@ impl MarketService for Client {
         resolution: &str,
         num_points: u32,
     ) -> Result<HistoricalPricesResponse, AppError> {
-        let path = format!("prices/{}/{}/{}", epic, resolution, num_points);
+        let num_points_str = num_points.to_string();
+        let path = build_encoded_path(&["prices", epic, resolution, &num_points_str], &[])?;
         info!(
             "Getting historical prices (v1) for epic: {}, resolution: {}, points: {}",
             epic, resolution, num_points
@@ -668,7 +800,8 @@ impl MarketService for Client {
         resolution: &str,
         num_points: u32,
     ) -> Result<HistoricalPricesResponse, AppError> {
-        let path = format!("prices/{}/{}/{}", epic, resolution, num_points);
+        let num_points_str = num_points.to_string();
+        let path = build_encoded_path(&["prices", epic, resolution, &num_points_str], &[])?;
         info!(
             "Getting historical prices (v2) for epic: {}, resolution: {}, points: {}",
             epic, resolution, num_points
@@ -685,7 +818,17 @@ impl MarketService for Client {
     async fn get_market_navigation(&self) -> Result<MarketNavigationResponse, AppError> {
         let path = "marketnavigation";
         info!("Getting top-level market navigation nodes");
-        let result: MarketNavigationResponse = self.http_client.get(path, Some(1)).await?;
+        let result: MarketNavigationResponse = match self.http_client.get(path, Some(1)).await {
+            Ok(resp) => resp,
+            Err(AppError::Unexpected(status)) if status == reqwest::StatusCode::NOT_FOUND => {
+                warn!(
+                    endpoint = path,
+                    "GET /marketnavigation returned 404 (unavailable on IG Demo accounts; use get_categories / get_all_markets for category discovery)"
+                );
+                return Err(AppError::NotFound);
+            }
+            Err(err) => return Err(err),
+        };
         debug!("{} navigation nodes found", result.nodes.len());
         debug!("{} markets found at root level", result.markets.len());
         Ok(result)
@@ -695,9 +838,20 @@ impl MarketService for Client {
         &self,
         node_id: &str,
     ) -> Result<MarketNavigationResponse, AppError> {
-        let path = format!("marketnavigation/{}", node_id);
+        let path = build_encoded_path(&["marketnavigation", node_id], &[])?;
         info!("Getting market navigation node: {}", node_id);
-        let result: MarketNavigationResponse = self.http_client.get(&path, Some(1)).await?;
+        let result: MarketNavigationResponse = match self.http_client.get(&path, Some(1)).await {
+            Ok(resp) => resp,
+            Err(AppError::Unexpected(status)) if status == reqwest::StatusCode::NOT_FOUND => {
+                warn!(
+                    node_id,
+                    endpoint = %path,
+                    "GET /marketnavigation/{{nodeId}} returned 404 (node not found or navigation unavailable on this account)"
+                );
+                return Err(AppError::NotFound);
+            }
+            Err(err) => return Err(err),
+        };
         debug!("{} child nodes found", result.nodes.len());
         debug!("{} markets found in node {}", result.markets.len(), node_id);
         Ok(result)
@@ -1091,7 +1245,10 @@ impl AccountService for Client {
         from: &str,
         to: &str,
     ) -> Result<AccountActivityResponse, AppError> {
-        let path = format!("history/activity?from={}&to={}&pageSize=500", from, to);
+        let path = build_encoded_path(
+            &["history", "activity"],
+            &[("from", from), ("to", to), ("pageSize", "500")],
+        )?;
         info!("Getting account activity");
         let result: AccountActivityResponse = self.http_client.get(&path, Some(3)).await?;
         debug!(
@@ -1106,10 +1263,15 @@ impl AccountService for Client {
         from: &str,
         to: &str,
     ) -> Result<AccountActivityResponse, AppError> {
-        let path = format!(
-            "history/activity?from={}&to={}&detailed=true&pageSize=500",
-            from, to
-        );
+        let path = build_encoded_path(
+            &["history", "activity"],
+            &[
+                ("from", from),
+                ("to", to),
+                ("detailed", "true"),
+                ("pageSize", "500"),
+            ],
+        )?;
         info!("Getting detailed account activity");
         let result: AccountActivityResponse = self.http_client.get(&path, Some(3)).await?;
         debug!(
@@ -1125,28 +1287,59 @@ impl AccountService for Client {
         to: &str,
     ) -> Result<TransactionHistoryResponse, AppError> {
         const PAGE_SIZE: u32 = 200;
+        let page_size_str = PAGE_SIZE.to_string();
         let mut all_transactions = Vec::new();
-        let mut current_page = 1;
+        let mut current_page: u32 = 1;
+        let mut expected_total_pages: Option<u32> = None;
         #[allow(unused_assignments)]
         let mut last_metadata = None;
 
         loop {
-            let path = format!(
-                "history/transactions?from={}&to={}&pageSize={}&pageNumber={}",
-                from, to, PAGE_SIZE, current_page
-            );
+            let page_str = current_page.to_string();
+            let path = build_encoded_path(
+                &["history", "transactions"],
+                &[
+                    ("from", from),
+                    ("to", to),
+                    ("pageSize", &page_size_str),
+                    ("pageNumber", &page_str),
+                ],
+            )?;
             info!("Getting transaction history page {}", current_page);
 
             let result: TransactionHistoryResponse = self.http_client.get(&path, Some(2)).await?;
 
-            let total_pages = result.metadata.page_data.total_pages as u32;
+            let total_pages = validate_one_based_page(
+                "history/transactions",
+                current_page,
+                result.metadata.page_data.page_number,
+                result.metadata.page_data.total_pages,
+                result.transactions.is_empty(),
+                expected_total_pages,
+            )?;
+            if total_pages > 0 {
+                expected_total_pages.get_or_insert(total_pages);
+            }
             last_metadata = Some(result.metadata);
             all_transactions.extend(result.transactions);
 
             if current_page >= total_pages {
                 break;
             }
-            current_page += 1;
+            current_page = current_page.checked_add(1).ok_or_else(|| {
+                history_pagination_error(
+                    "history/transactions",
+                    current_page,
+                    "page counter overflowed",
+                )
+            })?;
+            if current_page > MAX_HISTORY_PAGES {
+                return Err(history_pagination_error(
+                    "history/transactions",
+                    current_page,
+                    "transaction history page limit reached",
+                ));
+            }
         }
 
         debug!(
@@ -1230,7 +1423,7 @@ impl OrderService for Client {
         &self,
         deal_reference: &str,
     ) -> Result<OrderConfirmationResponse, AppError> {
-        let path = format!("confirms/{}", deal_reference);
+        let path = build_encoded_path(&["confirms", deal_reference], &[])?;
         info!("Getting confirmation for order: {}", deal_reference);
         let result: OrderConfirmationResponse = self.http_client.get(&path, Some(1)).await?;
         debug!("Confirmation obtained for order: {}", deal_reference);
@@ -1283,7 +1476,7 @@ impl OrderService for Client {
         deal_id: &str,
         update: &UpdatePositionRequest,
     ) -> Result<UpdatePositionResponse, AppError> {
-        let path = format!("positions/otc/{}", deal_id);
+        let path = build_encoded_path(&["positions", "otc", deal_id], &[])?;
         info!("Updating position: {}", deal_id);
         let result: UpdatePositionResponse = self
             .http_client
@@ -1307,7 +1500,7 @@ impl OrderService for Client {
         deal_id: &str,
         limit_level: Option<f64>,
     ) -> Result<UpdatePositionResponse, AppError> {
-        let path = format!("positions/otc/{}", deal_id);
+        let path = build_encoded_path(&["positions", "otc", deal_id], &[])?;
         info!("Updating position: {}", deal_id);
         let limit_level = limit_level.unwrap_or(0.0);
 
@@ -1385,7 +1578,7 @@ impl OrderService for Client {
         &self,
         deal_id: &str,
     ) -> Result<CreateWorkingOrderResponse, AppError> {
-        let path = format!("workingorders/otc/{}", deal_id);
+        let path = build_encoded_path(&["workingorders", "otc", deal_id], &[])?;
         let result: CreateWorkingOrderResponse = self
             .http_client
             .request_with_policy(
@@ -1404,7 +1597,7 @@ impl OrderService for Client {
     }
 
     async fn get_position(&self, deal_id: &str) -> Result<SinglePositionResponse, AppError> {
-        let path = format!("positions/{}", deal_id);
+        let path = build_encoded_path(&["positions", deal_id], &[])?;
         info!("Getting position: {}", deal_id);
         let result: SinglePositionResponse = self.http_client.get(&path, Some(2)).await?;
         debug!("Position obtained for deal: {}", deal_id);
@@ -1416,7 +1609,7 @@ impl OrderService for Client {
         deal_id: &str,
         update: &UpdateWorkingOrderRequest,
     ) -> Result<CreateWorkingOrderResponse, AppError> {
-        let path = format!("workingorders/otc/{}", deal_id);
+        let path = build_encoded_path(&["workingorders", "otc", deal_id], &[])?;
         info!("Updating working order: {}", deal_id);
         let result: CreateWorkingOrderResponse = self
             .http_client
@@ -1477,7 +1670,7 @@ impl WatchlistService for Client {
         &self,
         watchlist_id: &str,
     ) -> Result<WatchlistMarketsResponse, AppError> {
-        let path = format!("watchlists/{}", watchlist_id);
+        let path = build_encoded_path(&["watchlists", watchlist_id], &[])?;
         info!("Getting watchlist: {}", watchlist_id);
         let result: WatchlistMarketsResponse = self.http_client.get(&path, Some(1)).await?;
         debug!(
@@ -1489,7 +1682,7 @@ impl WatchlistService for Client {
     }
 
     async fn delete_watchlist(&self, watchlist_id: &str) -> Result<StatusResponse, AppError> {
-        let path = format!("watchlists/{}", watchlist_id);
+        let path = build_encoded_path(&["watchlists", watchlist_id], &[])?;
         info!("Deleting watchlist: {}", watchlist_id);
         let result: StatusResponse = self.http_client.delete(&path, Some(1)).await?;
         debug!("Watchlist deleted: {}", watchlist_id);
@@ -1501,7 +1694,7 @@ impl WatchlistService for Client {
         watchlist_id: &str,
         epic: &str,
     ) -> Result<StatusResponse, AppError> {
-        let path = format!("watchlists/{}", watchlist_id);
+        let path = build_encoded_path(&["watchlists", watchlist_id], &[])?;
         info!("Adding {} to watchlist: {}", epic, watchlist_id);
         let request = AddToWatchlistRequest {
             epic: epic.to_string(),
@@ -1516,7 +1709,7 @@ impl WatchlistService for Client {
         watchlist_id: &str,
         epic: &str,
     ) -> Result<StatusResponse, AppError> {
-        let path = format!("watchlists/{}/{}", watchlist_id, epic);
+        let path = build_encoded_path(&["watchlists", watchlist_id, epic], &[])?;
         info!("Removing {} from watchlist: {}", epic, watchlist_id);
         let result: StatusResponse = self.http_client.delete(&path, Some(1)).await?;
         debug!("Removed {} from watchlist: {}", epic, watchlist_id);
@@ -1535,7 +1728,7 @@ impl SentimentService for Client {
         market_ids: &[String],
     ) -> Result<ClientSentimentResponse, AppError> {
         let market_ids_str = market_ids.join(",");
-        let path = format!("clientsentiment?marketIds={}", market_ids_str);
+        let path = build_encoded_path(&["clientsentiment"], &[("marketIds", &market_ids_str)])?;
         info!("Getting client sentiment for {} markets", market_ids.len());
         let result: ClientSentimentResponse = self.http_client.get(&path, Some(1)).await?;
         debug!(
@@ -1549,7 +1742,7 @@ impl SentimentService for Client {
         &self,
         market_id: &str,
     ) -> Result<MarketSentiment, AppError> {
-        let path = format!("clientsentiment/{}", market_id);
+        let path = build_encoded_path(&["clientsentiment", market_id], &[])?;
         info!("Getting client sentiment for market: {}", market_id);
         let result: MarketSentiment = self.http_client.get(&path, Some(1)).await?;
         debug!(
@@ -1563,7 +1756,7 @@ impl SentimentService for Client {
         &self,
         market_id: &str,
     ) -> Result<ClientSentimentResponse, AppError> {
-        let path = format!("clientsentiment/related/{}", market_id);
+        let path = build_encoded_path(&["clientsentiment", "related", market_id], &[])?;
         info!("Getting related sentiment for market: {}", market_id);
         let result: ClientSentimentResponse = self.http_client.get(&path, Some(1)).await?;
         debug!(
@@ -1649,30 +1842,63 @@ impl CostsService for Client {
         // costsAndChargesHistory list (observed on demo with 100 and 500;
         // 50 returns entries). Keep the page size at 50.
         const PAGE_SIZE: u32 = 50;
+        let page_size_str = PAGE_SIZE.to_string();
         let from = ensure_zone_designator(from);
         let to = ensure_zone_designator(to);
         let mut all_entries = Vec::new();
         let mut current_page: u32 = 1;
+        let mut expected_total_pages: Option<u32> = None;
         #[allow(unused_assignments)]
         let mut last_pagination = None;
 
         loop {
-            let path = format!(
-                "indicativecostsandcharges/history/from/{}/to/{}?pageSize={}&pageNumber={}",
-                from, to, PAGE_SIZE, current_page
-            );
+            let page_str = current_page.to_string();
+            let path = build_encoded_path(
+                &[
+                    "indicativecostsandcharges",
+                    "history",
+                    "from",
+                    &from,
+                    "to",
+                    &to,
+                ],
+                &[("pageSize", &page_size_str), ("pageNumber", &page_str)],
+            )?;
             info!("Getting costs history page {}", current_page);
 
             let result: CostsHistoryResponse = self.http_client.get(&path, Some(1)).await?;
 
-            let total_pages = result.pagination.total_pages;
+            let total_pages = validate_one_based_page(
+                "indicativecostsandcharges/history",
+                current_page,
+                result.pagination.page_number,
+                result.pagination.total_pages,
+                result.costs_and_charges_history.is_empty(),
+                expected_total_pages,
+            )?;
+            if total_pages > 0 {
+                expected_total_pages.get_or_insert(total_pages);
+            }
             last_pagination = Some(result.pagination);
             all_entries.extend(result.costs_and_charges_history);
 
-            if i64::from(current_page) >= total_pages {
+            if current_page >= total_pages {
                 break;
             }
-            current_page += 1;
+            current_page = current_page.checked_add(1).ok_or_else(|| {
+                history_pagination_error(
+                    "indicativecostsandcharges/history",
+                    current_page,
+                    "page counter overflowed",
+                )
+            })?;
+            if current_page > MAX_HISTORY_PAGES {
+                return Err(history_pagination_error(
+                    "indicativecostsandcharges/history",
+                    current_page,
+                    "costs history page limit reached",
+                ));
+            }
         }
 
         debug!("Costs history obtained: {} entries", all_entries.len());
@@ -1689,10 +1915,14 @@ impl CostsService for Client {
         &self,
         quote_reference: &str,
     ) -> Result<DurableMediumResponse, AppError> {
-        let path = format!(
-            "indicativecostsandcharges/durablemedium/{}",
-            quote_reference
-        );
+        let path = build_encoded_path(
+            &[
+                "indicativecostsandcharges",
+                "durablemedium",
+                quote_reference,
+            ],
+            &[],
+        )?;
         info!("Getting durable medium for reference: {}", quote_reference);
         let result: DurableMediumResponse = self.http_client.get(&path, Some(1)).await?;
         debug!("Durable medium obtained for reference: {}", quote_reference);

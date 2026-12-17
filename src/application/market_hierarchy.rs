@@ -18,7 +18,7 @@ use crate::model::responses::MarketNavigationResponse;
 use crate::presentation::market::{MarketData, MarketNode};
 use std::future::Future;
 use std::pin::Pin;
-use tracing::{debug, error, warn};
+use tracing::{debug, error};
 
 /// Builds a market hierarchy recursively by traversing the navigation tree
 ///
@@ -31,8 +31,9 @@ use tracing::{debug, error, warn};
 /// Vector of MarketNode representing the hierarchy at this level
 ///
 /// # Errors
-/// Returns [`AppError`] when a navigation request fails with a non-recoverable
-/// error (rate limits and generic API errors degrade to partial results).
+/// Returns [`AppError`] whenever a root or child navigation request fails
+/// (including `404 NotFound`, rate limits, and generic API errors). Traversal
+/// fails loudly instead of silently degrading to a partial hierarchy.
 pub fn build_market_hierarchy<'a>(
     client: &'a Client,
     node_id: Option<&'a str>,
@@ -65,14 +66,9 @@ pub fn build_market_hierarchy<'a>(
                     }
                     Err(e) => {
                         error!(node_id = %id, error = ?e, "error getting navigation node");
-                        // If we hit a rate limit, return empty results instead of failing
-                        if matches!(e, AppError::RateLimitExceeded | AppError::Unexpected(_)) {
-                            warn!(
-                                node_id = %id,
-                                "rate limit or API error encountered, returning partial results"
-                            );
-                            return Ok(Vec::new());
-                        }
+                        // Do not silently swallow 404 or generic API errors into
+                        // an empty node list: that would make an incomplete
+                        // hierarchy look complete to callers.
                         return Err(e);
                     }
                 }
@@ -124,15 +120,9 @@ pub fn build_market_hierarchy<'a>(
                 }
                 Err(e) => {
                     error!(node_id = %node.id, error = ?e, "error building hierarchy for node");
-                    // Continue with other nodes even if one fails
-                    if depth < 7 {
-                        nodes.push(MarketNode {
-                            id: node.id.clone(),
-                            name: format!("{} (error: {})", node.name, e),
-                            children: Vec::new(),
-                            markets: Vec::new(),
-                        });
-                    }
+                    // Propagate the failure so a partial tree is never returned
+                    // as a complete hierarchy.
+                    return Err(e);
                 }
             }
         }
