@@ -239,6 +239,12 @@ struct Entry {
     created_uncertain_epoch: u64,
 }
 
+impl Drop for Entry {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 /// The open session, with the task draining its events.
 struct Session {
     /// Monotonic identifier so a dying event task from a previous session can
@@ -666,7 +672,7 @@ where
         let mut unsub_fut = std::pin::pin!(unsubscribe_fn(sub_id));
         if tokio::time::timeout_at(end, &mut unsub_fut).await.is_err() {
             old_entry.task.abort();
-            let _ = old_entry.task.await;
+            let _ = (&mut old_entry.task).await;
             let _ = retire_tx.send(RetirementOutcome::Failed);
             if *shutdown.borrow_and_update() {
                 return;
@@ -684,7 +690,7 @@ where
             .is_err()
         {
             old_entry.task.abort();
-            let _ = old_entry.task.await;
+            let _ = (&mut old_entry.task).await;
         }
         let _ = retire_tx.send(RetirementOutcome::Completed);
     })
@@ -827,6 +833,7 @@ where
     let deadline = tokio::time::Instant::now() + wait;
     loop {
         let (mut latest, session_gen, mut gen_watch) = acquire().await?;
+        let watched_gen = *gen_watch.borrow();
         let min_gen = session_gen.load(Ordering::Acquire);
         if let Some(quote) = current_quote_for_gen(&latest, min_gen) {
             return Ok(Some(quote));
@@ -836,7 +843,7 @@ where
                 let required_gen = session_gen.load(Ordering::Acquire);
                 opt.as_ref().is_some_and(|(g, _)| *g >= required_gen)
             });
-            let wait_gen = gen_watch.wait_for(|&g| g > min_gen);
+            let wait_gen = gen_watch.wait_for(|&g| g > watched_gen);
             tokio::select! {
                 res = wait_quote => QuoteWaitStep::Quote(res.map(|v| v.clone())),
                 res = wait_gen => QuoteWaitStep::GenAdvanced(res.is_ok()),
@@ -1282,7 +1289,7 @@ impl QuoteStreamer {
                 .is_err()
             {
                 entry.task.abort();
-                let _ = entry.task.await;
+                let _ = (&mut entry.task).await;
             }
         }
         for mut handle in drained_retiring {
@@ -1633,12 +1640,12 @@ mod tests {
                     }
                 }
                 EntryAction::StartRetirement {
-                    old_entry,
+                    mut old_entry,
                     retire_tx,
                     mut done_rx,
                 } => {
                     old_entry.task.abort();
-                    let _ = old_entry.task.await;
+                    let _ = (&mut old_entry.task).await;
                     let _ = retire_tx.send(RetirementOutcome::Completed);
                     let _ = done_rx.wait_for(|&s| s != RetirementOutcome::Pending).await;
                 }
@@ -1896,8 +1903,8 @@ mod tests {
         );
 
         shutdown_tx.send_replace(true);
-        if let Some(entry) = state.entries.remove(epic) {
-            let _ = entry.task.await;
+        if let Some(mut entry) = state.entries.remove(epic) {
+            let _ = (&mut entry.task).await;
         }
     }
 
