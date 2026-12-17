@@ -2328,18 +2328,20 @@ mod tests {
     #[tokio::test]
     async fn test_truncated_login_preserves_transport_error_and_per_gen_isolation() {
         use super::AppError;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
+        let connections = Arc::new(AtomicUsize::new(0));
+        let server_connections = Arc::clone(&connections);
 
-        // Serve a truncated HTTP/1.1 response (Content-Length: 500, closes after 5 bytes)
-        // after a small delay so concurrent callers join the same flight.
+        // Keep accepting connections and count them so an extra login from a
+        // clobbered flight would be observed rather than masked by a closed socket.
         let server_task = tokio::spawn(async move {
-            let mut served = 0usize;
             while let Ok((mut sock, _)) = listener.accept().await {
-                served += 1;
+                server_connections.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(async move {
                     let mut buf = [0u8; 1024];
                     let _ = sock.read(&mut buf).await;
@@ -2351,9 +2353,6 @@ mod tests {
                         .await;
                     let _ = sock.shutdown().await;
                 });
-                if served >= 2 {
-                    break;
-                }
             }
         });
 
@@ -2362,8 +2361,7 @@ mod tests {
 
         // Spawn two callers for generation 2 and one delayed caller for generation 1
         // concurrently: generation 1 must not clobber generation 2's flight, and
-        // both generation 2 callers must receive a transport error (Network/Io),
-        // never AuthError::Other.
+        // both leader and waiter must keep the same transient retry classification.
         let a1 = Arc::clone(&auth);
         let a2 = Arc::clone(&auth);
         let a_old = Arc::clone(&auth);
@@ -2381,12 +2379,24 @@ mod tests {
             ("waiter-gen2", r2),
             ("delayed-gen1", r_old),
         ] {
+            let err = res.expect_err("truncated login must fail");
             assert!(
-                matches!(res, Err(AppError::Network(_) | AppError::Io(_))),
-                "{label} must preserve transport error category, got {res:?}"
+                matches!(err, AppError::Network(_) | AppError::Io(_)),
+                "{label} must preserve transport error category, got {err:?}"
+            );
+            assert!(
+                crate::application::client::is_transient_confirmation_error(&err),
+                "{label} must preserve transient retry classification, got {err:?}"
             );
         }
 
-        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            2,
+            "expected exactly two login attempts, one per generation"
+        );
+
+        server_task.abort();
+        let _ = server_task.await;
     }
 }

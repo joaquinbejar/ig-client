@@ -437,16 +437,20 @@ async fn join_tasks(tasks: &mut Vec<JoinHandle<()>>) {
 /// [`Client::get_order_confirmation_w_retry`]:
 ///
 /// - [`AppError::RateLimitExceeded`] — rate limited.
-/// - [`AppError::Network`] — connection / transport error.
+/// - [`AppError::Network`] / [`AppError::Io`] — connection / transport error
+///   (including shared single-flight refresh transport failures).
 /// - [`AppError::NotFound`] / [`AppError::Unexpected`] with a `404` or `5xx`
 ///   status — confirmation not yet available or a server error.
 ///
 /// Everything else (auth failures, invalid input, deserialization, 4xx client
 /// errors) is permanent and returned to the caller immediately.
 #[must_use]
-fn is_transient_confirmation_error(err: &AppError) -> bool {
+pub(crate) fn is_transient_confirmation_error(err: &AppError) -> bool {
     match err {
-        AppError::RateLimitExceeded | AppError::Network(_) | AppError::NotFound => true,
+        AppError::RateLimitExceeded
+        | AppError::Network(_)
+        | AppError::Io(_)
+        | AppError::NotFound => true,
         AppError::Unexpected(status) => {
             *status == StatusCode::NOT_FOUND || status.is_server_error()
         }
