@@ -231,6 +231,10 @@ struct Entry {
     /// written by [`Self::task`], so a delayed `on_session_connected` reset
     /// can never clobber a fresh activation from a replacement session.
     activated_gen: Arc<AtomicU64>,
+    /// Immutable session generation in which this subscription was created.
+    /// Pinned into [`Self::task`] so a paused worker draining buffered events
+    /// from an older generation can never tag them with a newer generation.
+    entry_gen: u64,
     /// Session `uncertain_epoch` at the time this entry was created or reset.
     created_uncertain_epoch: u64,
 }
@@ -308,6 +312,10 @@ struct StreamerState {
     /// or duplicate an active unsubscribe before replacement. Completed
     /// handles are reaped across all EPICs on every lookup/eviction.
     retiring: HashMap<String, RetirementHandle>,
+    /// EPICs whose retirement failed on the current session (e.g. stalled
+    /// unsubscribe dispatch). Blocked from re-subscribing until the session
+    /// is replaced or reopened so no overlapping subscription can be started.
+    blocked_epics: HashSet<String>,
     /// Consecutive unactivated recovery attempts per EPIC in the current
     /// session; cleared on activation, session connect/reopen, or close.
     recovery_attempts: HashMap<String, RecoveryState>,
@@ -318,19 +326,27 @@ impl StreamerState {
     /// Updates state when the underlying Lightstreamer transport connects or
     /// replaces the session.
     ///
-    /// Always clears `recovery_attempts` and restarts `created_at` for entries
-    /// whose `activated_gen < current_gen` (which covers both entries created
-    /// during an outage on the same session and entries not yet re-activated on
-    /// a replaced session, without clobbering any entry that already received a
-    /// fresh `SUBOK`/snapshot for `current_gen` while this handler waited for
-    /// `state.lock()`).
+    /// Restarts `created_at` for entries whose `activated_gen < current_gen`
+    /// (covering both entries created during an outage on the same session and
+    /// entries not yet re-activated on a replaced session, without clobbering
+    /// any entry that already received a fresh `SUBOK`/snapshot for
+    /// `current_gen` while this handler waited for `state.lock()`).
+    ///
+    /// Only clears `recovery_attempts` and `blocked_epics` when `replaced` is
+    /// `true` (a brand-new server-side session); `Continuity::Preserved` and
+    /// `Recovered` keep the same session so repeated reconnects cannot bypass
+    /// the per-EPIC recovery cap or unblock a failed retirement.
     fn on_session_connected(
         &mut self,
         current_gen: u64,
+        replaced: bool,
         now: Instant,
         current_uncertain_epoch: u64,
     ) {
-        self.recovery_attempts.clear();
+        if replaced {
+            self.recovery_attempts.clear();
+            self.blocked_epics.clear();
+        }
         for entry in self.entries.values_mut() {
             if entry.activated_gen.load(Ordering::Acquire) < current_gen {
                 entry.created_at = now;
@@ -341,10 +357,21 @@ impl StreamerState {
 
     /// Reaps completed or finished (e.g. panicked) retirement handles across
     /// all EPICs so cancelled callers moving to other EPICs cannot accumulate
-    /// handles indefinitely.
+    /// handles indefinitely. Any EPIC whose retirement failed (or exited
+    /// without completing) is recorded in `blocked_epics` until the session is
+    /// replaced or reopened so subsequent lookups cannot overlap.
     fn reap_finished_retirements(&mut self) {
-        self.retiring.retain(|_, handle| {
-            *handle.done_rx.borrow() == RetirementOutcome::Pending && !handle.task.is_finished()
+        let blocked = &mut self.blocked_epics;
+        self.retiring.retain(|epic, handle| {
+            let outcome = *handle.done_rx.borrow();
+            match outcome {
+                RetirementOutcome::Pending if !handle.task.is_finished() => true,
+                RetirementOutcome::Completed => false,
+                RetirementOutcome::Failed | RetirementOutcome::Pending => {
+                    blocked.insert(epic.clone());
+                    false
+                }
+            }
         });
     }
 
@@ -428,6 +455,15 @@ impl StreamerState {
         // callers rotating across EPICs cannot leak handles or spin.
         self.reap_finished_retirements();
 
+        // If a previous retirement failed on this session (e.g. stalled
+        // unsubscribe dispatch), refuse to open an overlapping subscription
+        // until the session is replaced or reopened.
+        if self.blocked_epics.contains(epic) {
+            return Err(AppError::WebSocketError(format!(
+                "quote subscription for {epic} could not be retired cleanly on the current session"
+            )));
+        }
+
         // If a retirement is still in progress, let this caller wait on it
         // outside the lock instead of racing a duplicate subscription.
         if let Some(handle) = self.retiring.get(epic) {
@@ -448,7 +484,9 @@ impl StreamerState {
         }
 
         if let Some(entry) = self.entries.get_mut(epic) {
-            if entry.activated_gen.load(Ordering::Acquire) >= current_gen {
+            if entry.entry_gen >= current_gen
+                && entry.activated_gen.load(Ordering::Acquire) >= current_gen
+            {
                 self.recovery_attempts.remove(epic);
                 entry.last_used = now;
                 return Ok(EntryAction::Reuse(entry.latest.clone()));
@@ -460,6 +498,29 @@ impl StreamerState {
             if !session_connected {
                 entry.last_used = now;
                 return Ok(EntryAction::Reuse(entry.latest.clone()));
+            }
+
+            // An entry created in an older session generation is pinned to that
+            // generation so buffered old-generation events can never be
+            // misattributed to `current_gen`. Retire it immediately on
+            // reconnect without burning a recovery attempt so a fresh
+            // `current_gen` subscription replaces it cleanly.
+            if entry.entry_gen < current_gen {
+                let old_entry = self.entries.remove(epic).ok_or_else(|| {
+                    AppError::WebSocketError("missing quote subscription entry".to_string())
+                })?;
+                debug!(
+                    epic,
+                    entry_gen = old_entry.entry_gen,
+                    current_gen,
+                    "retiring stale-generation quote subscription after session replacement"
+                );
+                let (retire_tx, done_rx) = watch::channel(RetirementOutcome::Pending);
+                return Ok(EntryAction::StartRetirement {
+                    old_entry,
+                    retire_tx,
+                    done_rx,
+                });
             }
 
             let elapsed = now.saturating_duration_since(entry.created_at);
@@ -581,12 +642,16 @@ where
 }
 
 /// Spawns the background task draining a single `PRICE:` subscription stream.
+///
+/// `entry_gen` is the immutable session generation at subscription creation
+/// time so a paused worker draining buffered events from an older generation
+/// can never tag them with a newer generation after `Continuity::Replaced`.
 fn spawn_subscription_task<S>(
     name: String,
     mut updates: S,
     tx: watch::Sender<TaggedQuote>,
     activated_gen: Arc<AtomicU64>,
-    session_gen: Arc<AtomicU64>,
+    entry_gen: u64,
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()>
 where
@@ -611,12 +676,11 @@ where
             };
             match event {
                 SubscriptionEvent::Update(update) => {
-                    let cur_gen = session_gen.load(Ordering::Acquire);
-                    activated_gen.store(cur_gen, Ordering::Release);
+                    activated_gen.store(entry_gen, Ordering::Release);
                     let streaming_update = StreamingUpdate::from(update.as_ref());
                     match StreamQuote::try_from_streaming_update(&name, &streaming_update) {
                         Ok(next) => {
-                            if tx.send(Some((cur_gen, next))).is_err() {
+                            if tx.send(Some((entry_gen, next))).is_err() {
                                 return;
                             }
                         }
@@ -633,9 +697,8 @@ where
                 // callers never read a stale price from a replaced session,
                 // cleared snapshot, deferred bind, or undecodable frame.
                 SubscriptionEvent::Activated { .. } => {
-                    let cur_gen = session_gen.load(Ordering::Acquire);
-                    activated_gen.store(cur_gen, Ordering::Release);
-                    debug!(epic = %name, session_gen = cur_gen, "quote subscription activated; awaiting fresh snapshot");
+                    activated_gen.store(entry_gen, Ordering::Release);
+                    debug!(epic = %name, entry_gen, "quote subscription activated; awaiting fresh snapshot");
                     if tx.send(None).is_err() {
                         return;
                     }
@@ -703,6 +766,7 @@ impl QuoteStreamer {
                     session: State::Idle,
                     entries: HashMap::new(),
                     retiring: HashMap::new(),
+                    blocked_epics: HashSet::new(),
                     recovery_attempts: HashMap::new(),
                     next_session_id: 0,
                 }),
@@ -784,6 +848,7 @@ impl QuoteStreamer {
                     for (_, handle) in guard.retiring.drain() {
                         handle.task.abort();
                     }
+                    guard.blocked_epics.clear();
                     guard.recovery_attempts.clear();
                     if let State::Open(session) = std::mem::replace(&mut guard.session, State::Idle)
                     {
@@ -910,7 +975,7 @@ impl QuoteStreamer {
                             updates,
                             tx,
                             Arc::clone(&activated_gen),
-                            Arc::clone(&gen_arc),
+                            current_gen,
                             shutdown,
                         );
                         let created_at = Instant::now();
@@ -923,6 +988,7 @@ impl QuoteStreamer {
                                 last_used: created_at,
                                 created_at,
                                 activated_gen,
+                                entry_gen: current_gen,
                                 created_uncertain_epoch: current_uncertain_epoch,
                             },
                         );
@@ -992,12 +1058,14 @@ impl QuoteStreamer {
                 match event {
                     None => break,
                     Some(SessionEvent::Connected(conn)) => {
-                        events_connected.store(true, Ordering::Release);
                         let replaced = matches!(conn.continuity, Continuity::Replaced { .. });
                         // Advance session_gen BEFORE acquiring state.lock() so
-                        // callers immediately reject stale quotes and any fresh
-                        // SUBOK/snapshot from the replacement session is tagged
-                        // with the new generation rather than clobbered.
+                        // callers immediately reject stale quotes. Defer
+                        // marking `events_connected` true until
+                        // `on_session_connected` resets entry deadlines under
+                        // `state.lock()`, so a lookup queued ahead of this
+                        // handler cannot observe `connected == true` against a
+                        // stale pre-outage `created_at`.
                         let current_gen = if replaced {
                             let new_gen = events_gen.fetch_add(1, Ordering::AcqRel) + 1;
                             warn!(
@@ -1023,7 +1091,13 @@ impl QuoteStreamer {
                             );
                             if is_current {
                                 let epoch = events_uncertain.load(Ordering::Acquire);
-                                guard.on_session_connected(current_gen, Instant::now(), epoch);
+                                guard.on_session_connected(
+                                    current_gen,
+                                    replaced,
+                                    Instant::now(),
+                                    epoch,
+                                );
+                                events_connected.store(true, Ordering::Release);
                             }
                         }
                     }
@@ -1086,6 +1160,7 @@ impl QuoteStreamer {
             let drained: Vec<Entry> = guard.entries.drain().map(|(_, entry)| entry).collect();
             let retiring: Vec<RetirementHandle> =
                 guard.retiring.drain().map(|(_, handle)| handle).collect();
+            guard.blocked_epics.clear();
             guard.recovery_attempts.clear();
             let session = match std::mem::replace(&mut guard.session, State::Closed) {
                 State::Open(session) => Some(session),
@@ -1304,6 +1379,7 @@ mod tests {
                     last_used: now,
                     created_at: now,
                     activated_gen: Arc::new(AtomicU64::new(0)),
+                    entry_gen: 1,
                     created_uncertain_epoch: 0,
                 },
             );
@@ -1363,6 +1439,7 @@ mod tests {
             session: State::Idle,
             entries: HashMap::new(),
             retiring: HashMap::new(),
+            blocked_epics: HashSet::new(),
             recovery_attempts: HashMap::new(),
             next_session_id: 1,
         }
@@ -1373,7 +1450,7 @@ mod tests {
         epic: &str,
         created_at: Instant,
         created_uncertain_epoch: u64,
-        session_gen: Arc<AtomicU64>,
+        entry_gen: u64,
         shutdown: watch::Receiver<bool>,
     ) -> (
         tokio::sync::mpsc::UnboundedSender<SubscriptionEvent>,
@@ -1393,7 +1470,7 @@ mod tests {
             stream,
             quote_tx,
             Arc::clone(&activated_gen),
-            session_gen,
+            entry_gen,
             shutdown,
         );
         state.entries.insert(
@@ -1405,6 +1482,7 @@ mod tests {
                 last_used: created_at,
                 created_at,
                 activated_gen: Arc::clone(&activated_gen),
+                entry_gen,
                 created_uncertain_epoch,
             },
         );
@@ -1472,18 +1550,11 @@ mod tests {
         let timeout = Duration::from_secs(5);
         let cooldown = Duration::from_secs(30);
         let (shutdown_tx, _) = watch::channel(false);
-        let session_gen = Arc::new(AtomicU64::new(1));
         let mut state = new_test_state();
 
         let base = Instant::now();
-        let (_tx0, _act0, dropped0) = insert_mock_entry(
-            &mut state,
-            epic,
-            base,
-            0,
-            Arc::clone(&session_gen),
-            shutdown_tx.subscribe(),
-        );
+        let (_tx0, _act0, dropped0) =
+            insert_mock_entry(&mut state, epic, base, 0, 1, shutdown_tx.subscribe());
 
         // While the transport is disconnected, never retire or count attempts
         // even past `activation_timeout`.
@@ -1505,9 +1576,10 @@ mod tests {
         assert!(state.recovery_attempts.is_empty());
 
         // Non-replaced Connected after an outage restarts `created_at` for
-        // unactivated entries so they get a fresh activation window.
+        // unactivated entries so they get a fresh activation window, while
+        // preserving `recovery_attempts` on the same session.
         let t_reconnect = base + timeout * 5;
-        state.on_session_connected(1, t_reconnect, 1);
+        state.on_session_connected(1, false, t_reconnect, 1);
         let after_reconnect = resolve_for_test(
             &mut state,
             epic,
@@ -1552,14 +1624,8 @@ mod tests {
         // Exhaust the remaining bounded recovery attempts.
         for attempt in 2..=MAX_UNACTIVATED_RECOVERIES {
             let t = t_reconnect + timeout * attempt;
-            let (_tx, _act, dropped) = insert_mock_entry(
-                &mut state,
-                epic,
-                t,
-                1,
-                Arc::clone(&session_gen),
-                shutdown_tx.subscribe(),
-            );
+            let (_tx, _act, dropped) =
+                insert_mock_entry(&mut state, epic, t, 1, 1, shutdown_tx.subscribe());
             let res = resolve_for_test(
                 &mut state,
                 epic,
@@ -1584,14 +1650,8 @@ mod tests {
         // One more unactivated failure exceeds MAX_UNACTIVATED_RECOVERIES and
         // enters cooldown, rejecting subsequent calls during the cooldown.
         let t_final = t_reconnect + timeout * (MAX_UNACTIVATED_RECOVERIES + 1);
-        let (_tx_last, _act_last, dropped_last) = insert_mock_entry(
-            &mut state,
-            epic,
-            t_final,
-            2,
-            Arc::clone(&session_gen),
-            shutdown_tx.subscribe(),
-        );
+        let (_tx_last, _act_last, dropped_last) =
+            insert_mock_entry(&mut state, epic, t_final, 2, 1, shutdown_tx.subscribe());
         let err = resolve_for_test(
             &mut state,
             epic,
@@ -1626,6 +1686,24 @@ mod tests {
         .expect_err("subsequent calls during cooldown must stay bounded");
         assert!(matches!(err_during_cooldown, AppError::WebSocketError(_)));
 
+        // Non-replaced reconnect (Preserved/Recovered) retains the same
+        // session and must NOT reset `recovery_attempts` or bypass cooldown.
+        state.on_session_connected(1, false, t_final + timeout + Duration::from_secs(6), 3);
+        let still_in_cooldown = resolve_for_test(
+            &mut state,
+            epic,
+            t_final + timeout + Duration::from_secs(6),
+            timeout,
+            cooldown,
+            4,
+            1,
+            3,
+            true,
+        )
+        .await
+        .expect_err("Preserved/Recovered reconnect must not bypass recovery cooldown");
+        assert!(matches!(still_in_cooldown, AppError::WebSocketError(_)));
+
         // Once the cooldown elapses, a fresh subscription attempt is allowed.
         let after_cooldown = resolve_for_test(
             &mut state,
@@ -1653,7 +1731,6 @@ mod tests {
         let timeout = Duration::from_secs(5);
         let cooldown = Duration::from_secs(30);
         let (shutdown_tx, _) = watch::channel(false);
-        let session_gen = Arc::new(AtomicU64::new(1));
         let mut state = new_test_state();
         let base = Instant::now();
         state.recovery_attempts.insert(
@@ -1665,14 +1742,8 @@ mod tests {
             },
         );
 
-        let (event_tx, activated_gen, dropped) = insert_mock_entry(
-            &mut state,
-            epic,
-            base,
-            0,
-            Arc::clone(&session_gen),
-            shutdown_tx.subscribe(),
-        );
+        let (event_tx, activated_gen, dropped) =
+            insert_mock_entry(&mut state, epic, base, 0, 1, shutdown_tx.subscribe());
 
         // Deliver a delayed SUBOK after an uncertain outcome.
         event_tx
@@ -1779,18 +1850,13 @@ mod tests {
         );
 
         // Part 2: fresh gen-2 SUBOK arrives while state lock is held; delayed
-        // `on_session_connected(2, ...)` must NOT clobber it or re-subscribe.
+        // `on_session_connected(2, true, ...)` must NOT clobber it or
+        // re-subscribe.
         let state_mutex = Arc::new(Mutex::new(new_test_state()));
         let (event_tx_fresh, activated_fresh, dropped_fresh) = {
             let mut guard = state_mutex.lock().await;
-            let (ev, act, drp) = insert_mock_entry(
-                &mut guard,
-                epic,
-                base,
-                0,
-                Arc::clone(&session_gen),
-                shutdown_tx.subscribe(),
-            );
+            let (ev, act, drp) =
+                insert_mock_entry(&mut guard, epic, base, 0, gen2, shutdown_tx.subscribe());
             // Hold `guard` while gen-2 SUBOK is processed by the independent
             // subscription task!
             ev.send(SubscriptionEvent::Activated {
@@ -1813,7 +1879,7 @@ mod tests {
         let t_replace = base + timeout * 2;
         {
             let mut guard = state_mutex.lock().await;
-            guard.on_session_connected(gen2, t_replace, 1);
+            guard.on_session_connected(gen2, true, t_replace, 1);
             assert_eq!(
                 activated_fresh.load(Ordering::Acquire),
                 gen2,
@@ -1835,35 +1901,35 @@ mod tests {
             assert!(kept.is_some());
             assert!(!dropped_fresh.load(Ordering::SeqCst));
         }
+
+        // Part 3: when `Continuity::Replaced` advances to `gen3`, a paused
+        // gen-2 worker draining a buffered old `Activated` event stays pinned
+        // to `gen2` (`activated_gen == 2 < 3`) and is retired immediately on
+        // reconnect without burning a `recovery_attempts` slot.
+        let gen3 = session_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        event_tx_fresh
+            .send(SubscriptionEvent::Activated {
+                item_count: 1,
+                field_count: 4,
+                command_fields: None,
+            })
+            .expect("send buffered gen-2 Activated after gen3");
+        tokio::task::yield_now().await;
+        assert_eq!(
+            activated_fresh.load(Ordering::Acquire),
+            gen2,
+            "pinned gen-2 worker must never tag buffered events with gen3"
+        );
         drop(event_tx_fresh);
 
-        // Part 3: an entry that never receives a gen-3 SUBOK after another
-        // replacement is retired past `activation_timeout`.
-        let gen3 = session_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let t_replace3 = t_replace + timeout * 4;
         {
             let mut guard = state_mutex.lock().await;
-            guard.on_session_connected(gen3, t_replace3, 2);
-            let waiting = resolve_for_test(
-                &mut guard,
-                epic,
-                t_replace3 + Duration::from_secs(1),
-                timeout,
-                cooldown,
-                4,
-                gen3,
-                2,
-                true,
-            )
-            .await
-            .expect("within gen-3 grace window");
-            assert!(waiting.is_some());
-            assert!(!dropped_fresh.load(Ordering::SeqCst));
-
+            guard.on_session_connected(gen3, true, t_replace3, 2);
             let retired = resolve_for_test(
                 &mut guard,
                 epic,
-                t_replace3 + timeout,
+                t_replace3 + Duration::from_millis(10),
                 timeout,
                 cooldown,
                 4,
@@ -1872,9 +1938,13 @@ mod tests {
                 true,
             )
             .await
-            .expect("unactivated gen-3 entry retires");
+            .expect("stale gen-2 entry retires immediately after session replacement");
             assert!(retired.is_none());
             assert!(dropped_fresh.load(Ordering::SeqCst));
+            assert!(
+                !guard.recovery_attempts.contains_key(epic),
+                "retiring a stale-generation entry on session replacement must not burn recovery_attempts"
+            );
         }
     }
 
@@ -1885,18 +1955,11 @@ mod tests {
     async fn test_rejected_subscription_wakes_pending_quote_immediately() {
         let epic = "IX.D.REJECTED.IP";
         let (shutdown_tx, _) = watch::channel(false);
-        let session_gen = Arc::new(AtomicU64::new(1));
         let mut state = new_test_state();
         let base = Instant::now();
 
-        let (event_tx, _activated, _dropped) = insert_mock_entry(
-            &mut state,
-            epic,
-            base,
-            0,
-            session_gen,
-            shutdown_tx.subscribe(),
-        );
+        let (event_tx, _activated, _dropped) =
+            insert_mock_entry(&mut state, epic, base, 0, 1, shutdown_tx.subscribe());
         let mut latest = state
             .entries
             .get(epic)
@@ -1932,20 +1995,12 @@ mod tests {
         let timeout = Duration::from_secs(5);
         let cooldown = Duration::from_secs(30);
         let (shutdown_tx, _) = watch::channel(false);
-        let session_gen = Arc::new(AtomicU64::new(1));
         let state = Arc::new(Mutex::new(new_test_state()));
         let base = Instant::now();
 
         let (event_tx, _activated, _dropped) = {
             let mut guard = state.lock().await;
-            insert_mock_entry(
-                &mut guard,
-                epic,
-                base,
-                0,
-                Arc::clone(&session_gen),
-                shutdown_tx.subscribe(),
-            )
+            insert_mock_entry(&mut guard, epic, base, 0, 1, shutdown_tx.subscribe())
         };
 
         let command_log = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
@@ -2072,18 +2127,11 @@ mod tests {
         let timeout = Duration::from_secs(5);
         let cooldown = Duration::from_secs(30);
         let (shutdown_tx, _) = watch::channel(false);
-        let session_gen = Arc::new(AtomicU64::new(1));
         let mut state = new_test_state();
         let base = Instant::now();
 
-        let (_ev, _act, dropped) = insert_mock_entry(
-            &mut state,
-            epic,
-            base,
-            0,
-            session_gen,
-            shutdown_tx.subscribe(),
-        );
+        let (_ev, _act, dropped) =
+            insert_mock_entry(&mut state, epic, base, 0, 1, shutdown_tx.subscribe());
 
         let action = state
             .plan_entry_action(epic, base + timeout, timeout, cooldown, 4, 1, 1, true)
@@ -2123,6 +2171,101 @@ mod tests {
             dropped.load(Ordering::SeqCst),
             "old subscription stream must be aborted on retirement timeout"
         );
+
+        // Next lookup on the same session reaps the Failed handle into
+        // `blocked_epics` and refuses to subscribe without an ordered delete.
+        let blocked_err = state
+            .plan_entry_action(epic, base + timeout, timeout, cooldown, 4, 1, 1, true)
+            .err()
+            .expect("EPIC must stay blocked on the same session after Failed retirement");
+        assert!(matches!(blocked_err, AppError::WebSocketError(_)));
+        assert!(state.blocked_epics.contains(epic));
+
+        // Non-replaced reconnect (Preserved/Recovered) keeps the EPIC blocked.
+        state.on_session_connected(1, false, base + timeout * 2, 1);
+        assert!(state.blocked_epics.contains(epic));
+
+        // Replacing the session clears `blocked_epics` so a fresh subscription
+        // can proceed cleanly on the new server-side session.
+        state.on_session_connected(2, true, base + timeout * 2, 1);
+        assert!(!state.blocked_epics.contains(epic));
+        let unblocked = state
+            .plan_entry_action(epic, base + timeout * 2, timeout, cooldown, 4, 2, 1, true)
+            .expect("replaced session must unblock EPIC");
+        assert!(matches!(unblocked, EntryAction::Subscribe));
+    }
+
+    /// Regression for #157: after an outage longer than `activation_timeout`,
+    /// a lookup queued on `state.lock()` ahead of `on_session_connected` sees
+    /// `connected == false` until `on_session_connected` resets deadlines under
+    /// the same lock, so it does not prematurely retire the entry.
+    #[tokio::test]
+    async fn test_reconnect_publishes_connected_only_after_resetting_deadlines_under_lock() {
+        let epic = "IX.D.OUTAGE.IP";
+        let timeout = Duration::from_secs(5);
+        let cooldown = Duration::from_secs(30);
+        let (shutdown_tx, _) = watch::channel(false);
+        let state = Arc::new(Mutex::new(new_test_state()));
+        let connected = Arc::new(AtomicBool::new(false));
+        let base = Instant::now();
+
+        let (_ev, _act, dropped) = {
+            let mut guard = state.lock().await;
+            insert_mock_entry(&mut guard, epic, base, 0, 1, shutdown_tx.subscribe())
+        };
+
+        // Simulate a lookup acquiring `state.lock()` ahead of the reconnect
+        // handler after a long outage (`base + timeout * 5`). Because
+        // `connected` is NOT flipped true before `on_session_connected` runs
+        // under `state.lock()`, the lookup observes `connected == false` and
+        // reuses the entry.
+        let after_outage = base + timeout * 5;
+        {
+            let mut guard = state.lock().await;
+            let action = guard
+                .plan_entry_action(
+                    epic,
+                    after_outage,
+                    timeout,
+                    cooldown,
+                    4,
+                    1,
+                    0,
+                    connected.load(Ordering::Acquire),
+                )
+                .expect("queued lookup ahead of reconnect must reuse");
+            assert!(matches!(action, EntryAction::Reuse(_)));
+            assert!(!dropped.load(Ordering::SeqCst));
+        }
+
+        // Now the reconnect handler acquires `state.lock()`, resets deadlines,
+        // and only then publishes `connected = true`.
+        {
+            let mut guard = state.lock().await;
+            guard.on_session_connected(1, false, after_outage, 0);
+            connected.store(true, Ordering::Release);
+        }
+
+        // Subsequent lookup immediately after reconnect sees `connected == true`
+        // AND the refreshed `created_at`, so it still gets a full activation
+        // window.
+        {
+            let mut guard = state.lock().await;
+            let action = guard
+                .plan_entry_action(
+                    epic,
+                    after_outage + Duration::from_secs(1),
+                    timeout,
+                    cooldown,
+                    4,
+                    1,
+                    0,
+                    connected.load(Ordering::Acquire),
+                )
+                .expect("post-reconnect lookup gets fresh grace window");
+            assert!(matches!(action, EntryAction::Reuse(_)));
+            assert!(!dropped.load(Ordering::SeqCst));
+        }
     }
 
     /// Regression for #157: when the original `add` never reached IG, IG
@@ -2137,18 +2280,11 @@ mod tests {
         let timeout = Duration::from_secs(5);
         let cooldown = Duration::from_secs(30);
         let (shutdown_tx, _) = watch::channel(false);
-        let session_gen = Arc::new(AtomicU64::new(1));
         let mut state = new_test_state();
         let base = Instant::now();
 
-        let (_ev, _act, dropped) = insert_mock_entry(
-            &mut state,
-            epic,
-            base,
-            0,
-            session_gen,
-            shutdown_tx.subscribe(),
-        );
+        let (_ev, _act, dropped) =
+            insert_mock_entry(&mut state, epic, base, 0, 1, shutdown_tx.subscribe());
 
         let action = state
             .plan_entry_action(epic, base + timeout, timeout, cooldown, 4, 1, 1, true)
@@ -2204,7 +2340,6 @@ mod tests {
         let timeout = Duration::from_secs(5);
         let cooldown = Duration::from_secs(30);
         let (shutdown_tx, _) = watch::channel(false);
-        let session_gen = Arc::new(AtomicU64::new(1));
         let mut state = new_test_state();
         let base = Instant::now();
 
@@ -2212,14 +2347,8 @@ mod tests {
         // retirements finish in the background.
         for i in 0..4usize {
             let epic = format!("IX.D.ROTATE.{i}.IP");
-            let (ev, _act, _drp) = insert_mock_entry(
-                &mut state,
-                &epic,
-                base,
-                0,
-                Arc::clone(&session_gen),
-                shutdown_tx.subscribe(),
-            );
+            let (ev, _act, _drp) =
+                insert_mock_entry(&mut state, &epic, base, 0, 1, shutdown_tx.subscribe());
             let EntryAction::StartRetirement {
                 old_entry,
                 retire_tx,
@@ -2297,7 +2426,6 @@ mod tests {
         let timeout = Duration::from_secs(5);
         let cooldown = Duration::from_secs(30);
         let (shutdown_tx, _) = watch::channel(false);
-        let session_gen = Arc::new(AtomicU64::new(1));
         let mut state = new_test_state();
         let base = Instant::now();
 
@@ -2309,14 +2437,8 @@ mod tests {
                 last_updated: base,
             },
         );
-        let (_tx_a, act_a, _drop_a) = insert_mock_entry(
-            &mut state,
-            epic_a,
-            base,
-            0,
-            Arc::clone(&session_gen),
-            shutdown_tx.subscribe(),
-        );
+        let (_tx_a, act_a, _drop_a) =
+            insert_mock_entry(&mut state, epic_a, base, 0, 1, shutdown_tx.subscribe());
         act_a.store(1, Ordering::Release);
 
         // Request B with capacity 1: evicting activated A clears A's counter.
@@ -2335,21 +2457,15 @@ mod tests {
             epic_b,
             base + Duration::from_secs(1),
             0,
-            Arc::clone(&session_gen),
+            1,
             shutdown_tx.subscribe(),
         );
         for e in state.evict_lru_to_make_room(1, base + Duration::from_secs(2), 1) {
             e.task.abort();
         }
         let t_a2 = base + Duration::from_secs(2);
-        let (_tx_a2, _act_a2, _drop_a2) = insert_mock_entry(
-            &mut state,
-            epic_a,
-            t_a2,
-            0,
-            Arc::clone(&session_gen),
-            shutdown_tx.subscribe(),
-        );
+        let (_tx_a2, _act_a2, _drop_a2) =
+            insert_mock_entry(&mut state, epic_a, t_a2, 0, 1, shutdown_tx.subscribe());
         let first_timeout = resolve_for_test(
             &mut state,
             epic_a,
