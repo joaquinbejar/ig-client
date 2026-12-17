@@ -11,7 +11,7 @@
 use chrono::{Duration, Utc};
 use ig_client::prelude::*;
 use ig_client::presentation::transaction::TransactionList;
-use ig_client::storage::utils::store_transactions;
+use ig_client::storage::utils::{initialize_ig_options_table, store_transactions};
 use std::time::Duration as StdDuration;
 use tokio::{signal, time};
 use tracing::{debug, error, info};
@@ -43,6 +43,10 @@ async fn main() -> Result<(), ig_client::error::AppError> {
             return Err(e);
         }
     };
+
+    // Ensure the `ig_options` table exists and legacy schemas are migrated
+    // before entering the polling loop.
+    initialize_ig_options_table(&pool).await?;
 
     // Retain one client so sessions and rate budgets are shared across ticks.
     let client = Client::with_config(config.clone())?;
