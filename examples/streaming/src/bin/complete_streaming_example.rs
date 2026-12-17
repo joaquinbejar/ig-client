@@ -14,9 +14,7 @@
 
 use ig_client::application::client::StreamerClient;
 use ig_client::error::AppError;
-use ig_client::model::streaming::{
-    StreamingAccountDataField, StreamingMarketField, StreamingPriceField,
-};
+use ig_client::model::streaming::{StreamingAccountDataField, StreamingPriceField};
 use ig_client::prelude::setup_logger;
 use std::collections::HashSet;
 use tracing::info;
@@ -37,29 +35,7 @@ async fn main() -> Result<(), AppError> {
         "IX.D.FTSE.DAILY.IP".to_string(), // UK 100
     ];
 
-    // 1. Subscribe to market data
-    info!("Setting up market data subscription...");
-    let market_fields = HashSet::from([
-        StreamingMarketField::Bid,
-        StreamingMarketField::Offer,
-        StreamingMarketField::High,
-        StreamingMarketField::Low,
-        StreamingMarketField::Change,
-        StreamingMarketField::ChangePct,
-        StreamingMarketField::MarketState,
-    ]);
-
-    let mut market_receiver = client
-        .market_subscribe(epics.clone(), market_fields)
-        .await?;
-
-    tokio::spawn(async move {
-        while let Some(price_data) = market_receiver.recv().await {
-            info!("Market update: {}", price_data);
-        }
-    });
-
-    // 2. Subscribe to detailed price data
+    // 1. Subscribe to detailed price data (`PRICE:{accountId}:{epic}`)
     info!("Setting up price data subscription...");
     let price_fields = HashSet::from([
         StreamingPriceField::BidPrice1,
@@ -68,6 +44,7 @@ async fn main() -> Result<(), AppError> {
         StreamingPriceField::AskPrice2,
         StreamingPriceField::BidSize1,
         StreamingPriceField::AskSize1,
+        StreamingPriceField::DlgFlag,
         StreamingPriceField::Timestamp,
     ]);
 
@@ -75,11 +52,19 @@ async fn main() -> Result<(), AppError> {
 
     tokio::spawn(async move {
         while let Some(price_data) = price_receiver.recv().await {
-            info!("Price update: {}", price_data);
+            let epic = price_data.item_name.rsplit(':').next().unwrap_or("unknown");
+            info!(
+                epic,
+                bid = ?price_data.fields.bid_price1,
+                ask = ?price_data.fields.ask_price1,
+                dealing_flag = ?price_data.fields.dealing_flag,
+                timestamp = ?price_data.fields.timestamp,
+                "Price update"
+            );
         }
     });
 
-    // 3. Subscribe to trade updates
+    // 2. Subscribe to trade updates
     info!("Setting up trade subscription...");
     let mut trade_receiver = client.trade_subscribe().await?;
 

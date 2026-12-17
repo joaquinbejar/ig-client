@@ -14,12 +14,19 @@ use std::sync::Arc;
 use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
-/// The market fields this example asks IG for.
-const MARKET_FIELDS: [&str; 4] = ["HIGH", "LOW", "BID", "OFFER"];
+/// The `PRICE` fields this example asks IG for.
+const PRICE_FIELDS: [&str; 4] = ["BIDPRICE1", "ASKPRICE1", "DLG_FLAG", "TIMESTAMP"];
 
 fn callback(update: &PriceData) -> Result<(), AppError> {
-    let item = serde_json::to_string_pretty(&update)?;
-    info!("PriceData: {}", item);
+    let epic = update.item_name.rsplit(':').next().unwrap_or("unknown");
+    info!(
+        epic,
+        bid = ?update.fields.bid_price1,
+        ask = ?update.fields.ask_price1,
+        dealing_flag = ?update.fields.dealing_flag,
+        timestamp = ?update.fields.timestamp,
+        "Price update"
+    );
     Ok(())
 }
 
@@ -30,7 +37,7 @@ async fn main() -> Result<(), AppError> {
     let ws_info = http_client.ws_info().await?;
     debug!(
         server = %ws_info.server,
-        account_id = %ws_info.account_id,
+        account_id = %ig_client::utils::id::mask_account_id(&ws_info.account_id),
         "WebSocket info obtained"
     );
 
@@ -46,14 +53,16 @@ async fn main() -> Result<(), AppError> {
     let (ls_client, _session_events) = LsClient::connect(config).await?;
     info!("Connected to Lightstreamer");
 
-    // `MARKET:` items are served by IG's default data adapter.
+    // `PRICE:{accountId}:{epic}` items are served by IG's `Pricing` data adapter.
+    let item = format!("PRICE:{}:OP.D.OTCSPXWK.6720C.IP", ws_info.account_id);
     let updates = ls_client
         .subscribe(
             Subscription::new(
                 SubscriptionMode::Merge,
-                ItemGroup::from_items(["MARKET:OP.D.OTCSPXWK.6720C.IP"])?,
-                FieldSchema::from_fields(MARKET_FIELDS)?,
+                ItemGroup::from_items([item])?,
+                FieldSchema::from_fields(PRICE_FIELDS)?,
             )
+            .with_data_adapter("Pricing")
             .with_snapshot(Snapshot::On),
         )
         .await?;

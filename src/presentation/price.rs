@@ -1,6 +1,4 @@
-use crate::presentation::serialization::{
-    string_as_bool_opt, string_as_float_opt, string_as_int_opt,
-};
+use crate::presentation::serialization::{string_as_float_opt, string_as_int_opt};
 use pretty_simple_display::{DebugPretty, DisplaySimple};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -74,50 +72,6 @@ pub struct PriceFields {
     #[serde(with = "string_as_float_opt")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub low: Option<f64>,
-
-    /// Current bid price for the instrument
-    #[serde(rename = "BID")]
-    #[serde(with = "string_as_float_opt")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bid: Option<f64>,
-
-    /// Current offer (ask) price for the instrument
-    #[serde(rename = "OFFER")]
-    #[serde(with = "string_as_float_opt")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub offer: Option<f64>,
-
-    /// Price change from previous close
-    #[serde(rename = "CHANGE")]
-    #[serde(with = "string_as_float_opt")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub change: Option<f64>,
-
-    /// Percentage change from previous close
-    #[serde(rename = "CHANGE_PCT")]
-    #[serde(with = "string_as_float_opt")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub change_pct: Option<f64>,
-
-    /// Delayed-data flag (1 = delayed).
-    ///
-    /// This is IG's `MARKET_DELAY` wire field: a 0/1 flag, not a duration.
-    /// Kept in sync with [`crate::presentation::market::MarketFields::market_delay`],
-    /// which parses the same field the same way.
-    #[serde(rename = "MARKET_DELAY")]
-    #[serde(with = "string_as_bool_opt")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub market_delay: Option<bool>,
-
-    /// Current market state (e.g., "OPEN", "CLOSED", "SUSPENDED")
-    #[serde(rename = "MARKET_STATE")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub market_state: Option<String>,
-
-    /// Timestamp of the last price update
-    #[serde(rename = "UPDATE_TIME")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub update_time: Option<String>,
 
     /// Unique identifier for the bid quote
     #[serde(rename = "BIDQUOTEID")]
@@ -682,15 +636,6 @@ impl PriceData {
             }
         };
 
-        // Parse the MARKET_DELAY flag: IG sends "0" / "1" (delayed-data flag),
-        // not a duration. An empty string is treated as None.
-        let market_delay = match get_field("MARKET_DELAY").as_deref() {
-            Some("0") => Some(false),
-            Some("1") => Some(true),
-            Some("") | None => None,
-            Some(val) => return Err(format!("Invalid MARKET_DELAY value: {val}")),
-        };
-
         // Parse dealing flag (case-insensitive to handle potential lowercase conversion).
         // An empty string (produced when the server sends '#' for null) is treated as None.
         let dealing_flag = match get_field("DLG_FLAG")
@@ -717,13 +662,6 @@ impl PriceData {
             mid_open: parse_float("MID_OPEN")?,
             high: parse_float("HIGH")?,
             low: parse_float("LOW")?,
-            bid: parse_float("BID")?,
-            offer: parse_float("OFFER")?,
-            change: parse_float("CHANGE")?,
-            change_pct: parse_float("CHANGE_PCT")?,
-            market_delay,
-            market_state: get_field("MARKET_STATE"),
-            update_time: get_field("UPDATE_TIME"),
 
             bid_quote_id: get_field("BIDQUOTEID"),
             ask_quote_id: get_field("ASKQUOTEID"),

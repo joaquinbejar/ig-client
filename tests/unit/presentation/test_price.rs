@@ -62,7 +62,7 @@ fn test_price_data_default() {
 #[test]
 fn test_price_data_display() {
     let price = PriceData {
-        item_name: "MARKET:TEST".to_string(),
+        item_name: "PRICE:ACC:TEST".to_string(),
         item_pos: 1,
         fields: PriceFields::default(),
         changed_fields: PriceFields::default(),
@@ -76,7 +76,7 @@ fn test_price_data_display() {
 #[test]
 fn test_price_data_from_item_update_empty() {
     let item_update = StreamingUpdate {
-        item_name: Some("MARKET:TEST".to_string()),
+        item_name: Some("PRICE:ACC:TEST".to_string()),
         item_pos: 1,
         is_snapshot: false,
         fields: HashMap::new(),
@@ -90,11 +90,13 @@ fn test_price_data_from_item_update_empty() {
 #[test]
 fn test_price_data_from_item_update_with_bid_offer() {
     let mut fields = HashMap::new();
-    fields.insert("BID".to_string(), Some("100.5".to_string()));
-    fields.insert("OFFER".to_string(), Some("101.0".to_string()));
+    fields.insert("BIDPRICE1".to_string(), Some("100.5".to_string()));
+    fields.insert("ASKPRICE1".to_string(), Some("101.0".to_string()));
+    fields.insert("DLG_FLAG".to_string(), Some("DEAL".to_string()));
+    fields.insert("TIMESTAMP".to_string(), Some("1700000000123".to_string()));
 
     let item_update = StreamingUpdate {
-        item_name: Some("MARKET:TEST".to_string()),
+        item_name: Some("PRICE:ACC:TEST".to_string()),
         item_pos: 1,
         is_snapshot: true,
         fields: fields.clone(),
@@ -105,43 +107,80 @@ fn test_price_data_from_item_update_with_bid_offer() {
     assert!(result.is_ok());
 
     let price_data = result.unwrap();
+    assert_eq!(price_data.fields.bid_price1, Some(100.5));
+    assert_eq!(price_data.fields.ask_price1, Some(101.0));
+    assert_eq!(price_data.fields.dealing_flag, Some(DealingFlag::Deal));
+    assert_eq!(price_data.fields.timestamp, Some(1_700_000_000_123));
     let json = serde_json::to_string(&price_data).unwrap();
-    assert!(json.contains("MARKET:TEST"));
+    assert!(json.contains("PRICE:ACC:TEST"));
 }
 
 #[test]
 fn test_price_data_from_item_update_with_all_fields() {
+    // Sanitized PRICE:{accountId}:{epic} snapshot + partial update clearing bid.
     let mut fields = HashMap::new();
-    fields.insert("BID".to_string(), Some("100.5".to_string()));
-    fields.insert("OFFER".to_string(), Some("101.0".to_string()));
+    fields.insert("BIDPRICE1".to_string(), Some("100.5".to_string()));
+    fields.insert("ASKPRICE1".to_string(), Some("101.0".to_string()));
+    fields.insert("BIDSIZE1".to_string(), Some("50.0".to_string()));
+    fields.insert("ASKSIZE1".to_string(), Some("40.0".to_string()));
     fields.insert("HIGH".to_string(), Some("105.0".to_string()));
     fields.insert("LOW".to_string(), Some("95.0".to_string()));
     fields.insert("MID_OPEN".to_string(), Some("100.0".to_string()));
-    fields.insert("CHANGE".to_string(), Some("2.5".to_string()));
-    fields.insert("CHANGE_PCT".to_string(), Some("2.5".to_string()));
-    fields.insert("UPDATE_TIME".to_string(), Some("12:34:56".to_string()));
-    fields.insert("MARKET_DELAY".to_string(), Some("0".to_string()));
-    fields.insert("MARKET_STATE".to_string(), Some("TRADEABLE".to_string()));
+    fields.insert("NET_CHG".to_string(), Some("2.5".to_string()));
+    fields.insert("NET_CHG_PCT".to_string(), Some("2.5".to_string()));
+    fields.insert("TIMESTAMP".to_string(), Some("1700000000123".to_string()));
+    fields.insert("DELAY".to_string(), Some("0".to_string()));
+    fields.insert("DLG_FLAG".to_string(), Some("DEAL".to_string()));
 
     let item_update = StreamingUpdate {
-        item_name: Some("MARKET:FULL".to_string()),
+        item_name: Some("PRICE:ACC:FULL".to_string()),
         item_pos: 2,
         is_snapshot: true,
         fields: fields.clone(),
         changed_fields: HashMap::new(),
     };
 
-    let result = price_data_from_item_update(&item_update);
-    assert!(result.is_ok());
+    let price_data = price_data_from_item_update(&item_update).expect("valid PRICE snapshot");
+    assert_eq!(price_data.fields.bid_price1, Some(100.5));
+    assert_eq!(price_data.fields.ask_price1, Some(101.0));
+    assert_eq!(price_data.fields.bid_size1, Some(50.0));
+    assert_eq!(price_data.fields.ask_size1, Some(40.0));
+    assert_eq!(price_data.fields.high, Some(105.0));
+    assert_eq!(price_data.fields.low, Some(95.0));
+    assert_eq!(price_data.fields.mid_open, Some(100.0));
+    assert_eq!(price_data.fields.net_chg, Some(2.5));
+    assert_eq!(price_data.fields.net_chg_pct, Some(2.5));
+    assert_eq!(price_data.fields.timestamp, Some(1_700_000_000_123));
+    assert_eq!(price_data.fields.delay, Some(0.0));
+    assert_eq!(price_data.fields.dealing_flag, Some(DealingFlag::Deal));
+
+    // Partial update explicitly clearing BIDPRICE1 while keeping ASKPRICE1.
+    let mut partial_fields = HashMap::new();
+    partial_fields.insert("BIDPRICE1".to_string(), None);
+    partial_fields.insert("ASKPRICE1".to_string(), Some("101.25".to_string()));
+    partial_fields.insert("DLG_FLAG".to_string(), Some("DEAL".to_string()));
+    partial_fields.insert("TIMESTAMP".to_string(), Some("1700000000999".to_string()));
+
+    let partial_update = StreamingUpdate {
+        item_name: Some("PRICE:ACC:FULL".to_string()),
+        item_pos: 2,
+        is_snapshot: false,
+        fields: partial_fields,
+        changed_fields: HashMap::new(),
+    };
+    let cleared = price_data_from_item_update(&partial_update).expect("valid partial clear");
+    assert_eq!(cleared.fields.bid_price1, None);
+    assert_eq!(cleared.fields.ask_price1, Some(101.25));
+    assert_eq!(cleared.fields.timestamp, Some(1_700_000_000_999));
 }
 
 #[test]
 fn test_price_data_from_item_update_invalid_float() {
     let mut fields = HashMap::new();
-    fields.insert("BID".to_string(), Some("invalid".to_string()));
+    fields.insert("BIDPRICE1".to_string(), Some("invalid".to_string()));
 
     let item_update = StreamingUpdate {
-        item_name: Some("MARKET:TEST".to_string()),
+        item_name: Some("PRICE:ACC:TEST".to_string()),
         item_pos: 1,
         is_snapshot: false,
         fields,
@@ -158,7 +197,7 @@ fn test_price_data_from_item_update_invalid_float() {
         .expect_err("invalid float must yield an error")
         .to_string();
     assert!(
-        err.contains("BID"),
+        err.contains("BIDPRICE1"),
         "error should name the offending field, got: {err}"
     );
     assert!(
@@ -170,11 +209,11 @@ fn test_price_data_from_item_update_invalid_float() {
 #[test]
 fn test_price_data_from_item_update_empty_strings() {
     let mut fields = HashMap::new();
-    fields.insert("BID".to_string(), Some("".to_string()));
-    fields.insert("OFFER".to_string(), Some("".to_string()));
+    fields.insert("BIDPRICE1".to_string(), Some("".to_string()));
+    fields.insert("ASKPRICE1".to_string(), Some("".to_string()));
 
     let item_update = StreamingUpdate {
-        item_name: Some("MARKET:TEST".to_string()),
+        item_name: Some("PRICE:ACC:TEST".to_string()),
         item_pos: 1,
         is_snapshot: false,
         fields,
@@ -188,13 +227,13 @@ fn test_price_data_from_item_update_empty_strings() {
 #[test]
 fn test_price_data_from_item_update_with_changed_fields() {
     let mut fields = HashMap::new();
-    fields.insert("BID".to_string(), Some("100.5".to_string()));
+    fields.insert("BIDPRICE1".to_string(), Some("100.5".to_string()));
 
     let mut changed_fields = HashMap::new();
-    changed_fields.insert("BID".to_string(), Some("101.0".to_string()));
+    changed_fields.insert("BIDPRICE1".to_string(), Some("101.0".to_string()));
 
     let item_update = StreamingUpdate {
-        item_name: Some("MARKET:TEST".to_string()),
+        item_name: Some("PRICE:ACC:TEST".to_string()),
         item_pos: 1,
         is_snapshot: false,
         fields,
@@ -203,12 +242,15 @@ fn test_price_data_from_item_update_with_changed_fields() {
 
     let result = price_data_from_item_update(&item_update);
     assert!(result.is_ok());
+    let price_data = result.unwrap();
+    assert_eq!(price_data.fields.bid_price1, Some(100.5));
+    assert_eq!(price_data.changed_fields.bid_price1, Some(101.0));
 }
 
 #[test]
 fn test_price_data_clone() {
     let price = PriceData {
-        item_name: "MARKET:TEST".to_string(),
+        item_name: "PRICE:ACC:TEST".to_string(),
         item_pos: 1,
         fields: PriceFields::default(),
         changed_fields: PriceFields::default(),
@@ -227,10 +269,10 @@ fn test_price_data_from_item_update_empty_dlg_flag_is_none() {
     // (empty text), which the seam maps to `Some("")`. A `#` (null) would map
     // to `None` — see `test_price_data_from_item_update_null_dlg_flag_is_none`.
     fields.insert("DLG_FLAG".to_string(), Some("".to_string()));
-    fields.insert("BID".to_string(), Some("100.5".to_string()));
+    fields.insert("BIDPRICE1".to_string(), Some("100.5".to_string()));
 
     let item_update = StreamingUpdate {
-        item_name: Some("MARKET:TEST".to_string()),
+        item_name: Some("PRICE:ACC:TEST".to_string()),
         item_pos: 1,
         is_snapshot: false,
         fields,
@@ -253,10 +295,10 @@ fn test_price_data_from_item_update_null_dlg_flag_is_none() {
     // parser must treat it as absent just the same.
     let mut fields = HashMap::new();
     fields.insert("DLG_FLAG".to_string(), None);
-    fields.insert("BID".to_string(), Some("100.5".to_string()));
+    fields.insert("BIDPRICE1".to_string(), Some("100.5".to_string()));
 
     let item_update = StreamingUpdate {
-        item_name: Some("MARKET:TEST".to_string()),
+        item_name: Some("PRICE:ACC:TEST".to_string()),
         item_pos: 1,
         is_snapshot: false,
         fields,
@@ -271,7 +313,7 @@ fn test_price_data_from_item_update_null_dlg_flag_is_none() {
         "null DLG_FLAG should be parsed as None"
     );
     assert_eq!(
-        price_data.fields.bid,
+        price_data.fields.bid_price1,
         Some(100.5),
         "a null field must not disturb its neighbours"
     );
@@ -283,7 +325,7 @@ fn test_price_data_from_item_update_closingsonly_flag() {
     fields.insert("DLG_FLAG".to_string(), Some("CLOSINGSONLY".to_string()));
 
     let item_update = StreamingUpdate {
-        item_name: Some("MARKET:TEST".to_string()),
+        item_name: Some("PRICE:ACC:TEST".to_string()),
         item_pos: 1,
         is_snapshot: false,
         fields,
@@ -306,7 +348,7 @@ fn test_price_data_from_item_update_closingonly_backward_compat() {
     fields.insert("DLG_FLAG".to_string(), Some("CLOSINGONLY".to_string()));
 
     let item_update = StreamingUpdate {
-        item_name: Some("MARKET:TEST".to_string()),
+        item_name: Some("PRICE:ACC:TEST".to_string()),
         item_pos: 1,
         is_snapshot: false,
         fields,
@@ -325,13 +367,13 @@ fn test_price_data_from_item_update_closingonly_backward_compat() {
 #[test]
 fn test_price_data_from_item_update_with_net_chg_fields() {
     let mut fields = HashMap::new();
-    fields.insert("BID".to_string(), Some("100.5".to_string()));
+    fields.insert("BIDPRICE1".to_string(), Some("100.5".to_string()));
     fields.insert("NET_CHG".to_string(), Some("-0.5".to_string()));
     fields.insert("NET_CHG_PCT".to_string(), Some("-0.49".to_string()));
     fields.insert("DELAY".to_string(), Some("0".to_string()));
 
     let item_update = StreamingUpdate {
-        item_name: Some("MARKET:TEST".to_string()),
+        item_name: Some("PRICE:ACC:TEST".to_string()),
         item_pos: 1,
         is_snapshot: true,
         fields,
@@ -354,7 +396,7 @@ fn test_price_data_from_trait_does_not_panic_on_error() {
     fields.insert("DLG_FLAG".to_string(), Some("UNKNOWN_FLAG".to_string()));
 
     let item_update = StreamingUpdate {
-        item_name: Some("MARKET:TEST".to_string()),
+        item_name: Some("PRICE:ACC:TEST".to_string()),
         item_pos: 1,
         is_snapshot: false,
         fields,
@@ -375,11 +417,10 @@ fn test_price_fields_round_trip_with_none_fields() {
     // Build a realistic, sparse update (only a few populated fields) and prove
     // it round-trips.
     let fields = PriceFields {
-        bid: Some(18000.5),
-        offer: Some(18001.5),
-        market_delay: Some(false),
-        market_state: Some("TRADEABLE".to_string()),
-        update_time: Some("12:34:56".to_string()),
+        bid_price1: Some(18000.5),
+        ask_price1: Some(18001.5),
+        dealing_flag: Some(DealingFlag::Deal),
+        delay: Some(0.0),
         timestamp: Some(1_700_000_000_000),
         ..Default::default()
     };
@@ -390,55 +431,14 @@ fn test_price_fields_round_trip_with_none_fields() {
 
     let restored: PriceFields =
         serde_json::from_str(&json).expect("PriceFields must deserialize its own output");
-    assert_eq!(restored.bid, Some(18000.5));
-    assert_eq!(restored.offer, Some(18001.5));
-    assert_eq!(restored.market_delay, Some(false));
-    assert_eq!(restored.market_state.as_deref(), Some("TRADEABLE"));
-    assert_eq!(restored.update_time.as_deref(), Some("12:34:56"));
+    assert_eq!(restored.bid_price1, Some(18000.5));
+    assert_eq!(restored.ask_price1, Some(18001.5));
+    assert_eq!(restored.dealing_flag, Some(DealingFlag::Deal));
+    assert_eq!(restored.delay, Some(0.0));
     assert_eq!(restored.timestamp, Some(1_700_000_000_000));
     // Absent fields round-trip back to None.
     assert!(restored.mid_open.is_none());
     assert!(restored.high.is_none());
-}
-
-#[test]
-fn test_price_data_from_item_update_market_delay_flag() {
-    // MARKET_DELAY is a 0/1 delayed-data flag, parsed as a bool (not seconds).
-    let mut fields = HashMap::new();
-    fields.insert("MARKET_DELAY".to_string(), Some("1".to_string()));
-
-    let item_update = StreamingUpdate {
-        item_name: Some("MARKET:TEST".to_string()),
-        item_pos: 1,
-        is_snapshot: true,
-        fields,
-        changed_fields: HashMap::new(),
-    };
-
-    let result = price_data_from_item_update(&item_update);
-    assert!(result.is_ok());
-    let price_data = result.expect("market delay flag should parse");
-    assert_eq!(price_data.fields.market_delay, Some(true));
-}
-
-#[test]
-fn test_price_data_from_item_update_market_delay_invalid_is_error() {
-    let mut fields = HashMap::new();
-    fields.insert("MARKET_DELAY".to_string(), Some("7".to_string()));
-
-    let item_update = StreamingUpdate {
-        item_name: Some("MARKET:TEST".to_string()),
-        item_pos: 1,
-        is_snapshot: true,
-        fields,
-        changed_fields: HashMap::new(),
-    };
-
-    let result = price_data_from_item_update(&item_update);
-    assert!(
-        result.is_err(),
-        "a non-0/1 MARKET_DELAY value must surface an error"
-    );
 }
 
 #[test]
@@ -449,7 +449,7 @@ fn test_price_data_from_item_update_timestamp_is_epoch_millis_i64() {
     fields.insert("TIMESTAMP".to_string(), Some("1700000000123".to_string()));
 
     let item_update = StreamingUpdate {
-        item_name: Some("MARKET:TEST".to_string()),
+        item_name: Some("PRICE:ACC:TEST".to_string()),
         item_pos: 1,
         is_snapshot: true,
         fields,
@@ -469,7 +469,7 @@ fn test_price_data_from_item_update_dlg_flag_with_trailing_spaces() {
     fields.insert("DLG_FLAG".to_string(), Some("DEAL         ".to_string()));
 
     let item_update = StreamingUpdate {
-        item_name: Some("MARKET:TEST".to_string()),
+        item_name: Some("PRICE:ACC:TEST".to_string()),
         item_pos: 1,
         is_snapshot: false,
         fields,

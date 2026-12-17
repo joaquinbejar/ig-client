@@ -42,9 +42,8 @@ use crate::model::responses::{
 use crate::model::retry::{RequestPolicy, backoff_delay};
 #[cfg(feature = "streaming")]
 use crate::model::streaming::{
-    StreamingAccountDataField, StreamingChartField, StreamingMarketField, StreamingPriceField,
-    get_streaming_account_data_fields, get_streaming_chart_fields, get_streaming_market_fields,
-    get_streaming_price_fields,
+    StreamingAccountDataField, StreamingChartField, StreamingPriceField,
+    get_streaming_account_data_fields, get_streaming_chart_fields, get_streaming_price_fields,
 };
 #[cfg(feature = "streaming")]
 use crate::presentation::account::AccountFields;
@@ -1972,10 +1971,9 @@ impl OperationsService for Client {
 
 /// Streaming client for IG Markets real-time data.
 ///
-/// One Lightstreamer session carries every IG channel: market data
-/// (`MARKET:`), detailed prices (`PRICE:`, served by the `Pricing` data
-/// adapter), trade confirmations (`TRADE:`), account balances (`ACCOUNT:`) and
-/// candles (`CHART:`). The data adapter is a property of the *subscription*, so
+/// One Lightstreamer session carries every IG channel: detailed prices
+/// (`PRICE:`, served by the `Pricing` data adapter), trade confirmations
+/// (`TRADE:`), account balances (`ACCOUNT:`), and candles (`CHART:`). The data adapter is a property of the *subscription*, so
 /// one session is enough — the pair of connections this type used to open was a
 /// workaround for the previous client library.
 ///
@@ -2019,7 +2017,7 @@ pub struct StreamerClient {
     converter_tasks: Vec<JoinHandle<()>>,
     // Flags indicating whether there is at least one active subscription of
     // each kind, so `connect` can report what it is actually waiting on.
-    has_market_stream_subs: bool,
+    has_non_price_subs: bool,
     has_price_stream_subs: bool,
 }
 
@@ -2080,7 +2078,7 @@ impl StreamerClient {
             session_events: None,
             shutdown_tx,
             converter_tasks: Vec::new(),
-            has_market_stream_subs: false,
+            has_non_price_subs: false,
             has_price_stream_subs: false,
         })
     }
@@ -2196,79 +2194,6 @@ impl StreamerClient {
         Ok(rx)
     }
 
-    /// Subscribes to market data updates for the specified instruments.
-    ///
-    /// This method creates a subscription to receive real-time market data updates
-    /// for the given EPICs and returns a channel receiver for consuming the updates.
-    ///
-    /// # IG demo refuses `MARKET:` items
-    ///
-    /// IG's demo Lightstreamer servers refuse every `MARKET:{epic}` group with
-    /// code 21 ("Invalid group"), whatever the EPIC: measured on 2026-10-23 and
-    /// again on 2026-11-26 on an IG UK demo account, where `CS.D.EURUSD.CFD.IP`,
-    /// `IX.D.FTSE.DAILY.IP` and index options were all refused, alone and grouped.
-    /// The refusal arrives after the session opens, as an error log and a closed
-    /// receiver, not as an `Err` from this call. Use [`Self::price_subscribe`]
-    /// (`PRICE:{account}:{epic}` on the `Pricing` adapter), which IG serves on the
-    /// same account; its `NET_CHG`, `BIDPRICE1`, `ASKPRICE1`, `TIMESTAMP` and
-    /// `DLG_FLAG` fields cover what this subscription offers.
-    ///
-    /// # Arguments
-    ///
-    /// * `epics` - List of instrument EPICs to subscribe to
-    /// * `fields` - Set of market data fields to receive (e.g., BID, OFFER, etc.)
-    ///
-    /// # Returns
-    ///
-    /// Returns a receiver channel for `PriceData` updates, or an error if
-    /// the subscription setup failed.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AppError::InvalidInput`] if `epics` or `fields` is empty or
-    /// contains a name Lightstreamer rejects, and [`AppError::WebSocketError`]
-    /// if the session cannot be opened or the subscription cannot be sent.
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// let mut receiver = client.market_subscribe(
-    ///     vec!["IX.D.DAX.DAILY.IP".to_string()],
-    ///     fields
-    /// ).await?;
-    ///
-    /// tokio::spawn(async move {
-    ///     while let Some(price_data) = receiver.recv().await {
-    ///         println!("Price update: {:?}", price_data);
-    ///     }
-    /// });
-    /// ```
-    pub async fn market_subscribe(
-        &mut self,
-        epics: Vec<String>,
-        fields: HashSet<StreamingMarketField>,
-    ) -> Result<mpsc::UnboundedReceiver<PriceData>, AppError> {
-        let epic_count = epics.len();
-        let items: Vec<String> = epics
-            .into_iter()
-            .map(|epic| format!("MARKET:{epic}"))
-            .collect();
-        let subscription = Subscription::new(
-            SubscriptionMode::Merge,
-            ItemGroup::from_items(items)?,
-            FieldSchema::from_fields(get_streaming_market_fields(&fields))?,
-        )
-        .with_snapshot(Snapshot::On);
-
-        let receiver = self
-            .subscribe_and_convert(subscription, "market", |update| PriceData::from(update))
-            .await?;
-        self.has_market_stream_subs = true;
-
-        info!("Market subscription created for {epic_count} instruments");
-        Ok(receiver)
-    }
-
     /// Subscribes to trade updates for the account.
     ///
     /// This method creates a subscription to receive real-time trade confirmations,
@@ -2312,7 +2237,7 @@ impl StreamerClient {
                 crate::presentation::trade::TradeData::from(update).fields
             })
             .await?;
-        self.has_market_stream_subs = true;
+        self.has_non_price_subs = true;
 
         info!(
             account_id = %crate::utils::id::mask_account_id(&account_id),
@@ -2370,7 +2295,7 @@ impl StreamerClient {
                 crate::presentation::account::AccountData::from(update).fields
             })
             .await?;
-        self.has_market_stream_subs = true;
+        self.has_non_price_subs = true;
 
         info!(
             account_id = %crate::utils::id::mask_account_id(&account_id),
@@ -2526,7 +2451,7 @@ impl StreamerClient {
         let receiver = self
             .subscribe_and_convert(subscription, "chart", |update| ChartData::from(update))
             .await?;
-        self.has_market_stream_subs = true;
+        self.has_non_price_subs = true;
 
         info!("Chart subscription created for {epic_count} instruments (scale: {scale})");
         Ok(receiver)
@@ -2566,7 +2491,7 @@ impl StreamerClient {
         };
 
         info!(
-            market_subscriptions = self.has_market_stream_subs,
+            non_price_subscriptions = self.has_non_price_subs,
             price_subscriptions = self.has_price_stream_subs,
             "Streaming session running"
         );

@@ -9,9 +9,9 @@
 //! This module provides a wrapper around `StreamerClient` that allows dynamic
 //! addition and removal of market subscriptions from multiple threads.
 
-use crate::application::client::StreamerClient;
+use crate::application::client::{Client, StreamerClient};
 use crate::error::AppError;
-use crate::model::streaming::StreamingMarketField;
+use crate::model::streaming::StreamingPriceField;
 use crate::presentation::price::PriceData;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -69,15 +69,15 @@ impl Drop for StartingReservation {
 ///
 /// ```ignore
 /// use ig_client::application::dynamic_streamer::DynamicMarketStreamer;
-/// use ig_client::model::streaming::StreamingMarketField;
+/// use ig_client::model::streaming::StreamingPriceField;
 /// use std::collections::HashSet;
 ///
 /// #[tokio::main]
 /// async fn main() -> Result<(), ig_client::error::AppError> {
 ///     // Create fields to subscribe to
 ///     let fields = HashSet::from([
-///         StreamingMarketField::Bid,
-///         StreamingMarketField::Offer,
+///         StreamingPriceField::BidPrice1,
+///         StreamingPriceField::AskPrice1,
 ///     ]);
 ///
 ///     // Create the dynamic streamer
@@ -107,16 +107,22 @@ impl Drop for StartingReservation {
 /// }
 /// ```
 pub struct DynamicMarketStreamer {
+    /// Optional caller-supplied REST `Client` (controls the account used for
+    /// `PRICE:{accountId}:{epic}` subscriptions instead of reading from env).
+    client: Option<Client>,
     /// Set of EPICs currently subscribed
     epics: Arc<RwLock<HashSet<String>>>,
-    /// Market fields to subscribe to
-    fields: HashSet<StreamingMarketField>,
+    /// Price fields to subscribe to (`PRICE:{accountId}:{epic}`)
+    fields: HashSet<StreamingPriceField>,
     /// Channel sender for price updates
     price_tx: Arc<RwLock<Option<mpsc::UnboundedSender<PriceData>>>>,
     /// Channel receiver for price updates (taken on first get_receiver call)
     price_rx: Arc<RwLock<Option<mpsc::UnboundedReceiver<PriceData>>>>,
-    /// Flag indicating if the streamer is connected
-    is_connected: Arc<RwLock<bool>>,
+    /// Observable connection-status channel (`true` while connected, `false`
+    /// when disconnected or when an upstream subscription closes/is refused).
+    /// Serves as the single source of truth for [`Self::is_connected`] and
+    /// [`Self::subscribe_status`].
+    status_tx: Arc<watch::Sender<bool>>,
     /// Shutdown signal for current connection
     shutdown_signal: Arc<RwLock<Option<Arc<Notify>>>>,
     /// Completion handshake for the current connection task: flips to `Some`
@@ -158,27 +164,62 @@ impl DynamicMarketStreamer {
     ///
     /// ```ignore
     /// let fields = HashSet::from([
-    ///     StreamingMarketField::Bid,
-    ///     StreamingMarketField::Offer,
+    ///     StreamingPriceField::BidPrice1,
+    ///     StreamingPriceField::AskPrice1,
     /// ]);
     /// let streamer = DynamicMarketStreamer::new(fields);
     /// ```
     #[must_use]
-    pub fn new(fields: HashSet<StreamingMarketField>) -> Self {
+    pub fn new(fields: HashSet<StreamingPriceField>) -> Self {
+        Self::build(None, fields)
+    }
+
+    /// Creates a new dynamic market streamer bound to an existing [`Client`].
+    ///
+    /// Prefer this constructor when the caller already manages a [`Client`]
+    /// (for example after `switch_account` or in a multi-account service), so
+    /// `PRICE:{accountId}:{epic}` subscriptions use that client's account and
+    /// session rather than reading credentials from the process environment.
+    #[must_use]
+    pub fn with_client(client: Client, fields: HashSet<StreamingPriceField>) -> Self {
+        Self::build(Some(client), fields)
+    }
+
+    fn build(client: Option<Client>, fields: HashSet<StreamingPriceField>) -> Self {
         let (price_tx, price_rx) = mpsc::unbounded_channel();
+        let (status_tx, _) = watch::channel(false);
 
         Self {
+            client,
             epics: Arc::new(RwLock::new(HashSet::new())),
             fields,
             price_tx: Arc::new(RwLock::new(Some(price_tx))),
             price_rx: Arc::new(RwLock::new(Some(price_rx))),
-            is_connected: Arc::new(RwLock::new(false)),
+            status_tx: Arc::new(status_tx),
             shutdown_signal: Arc::new(RwLock::new(None)),
             stopped_signal: Arc::new(RwLock::new(None)),
             lifecycle_lock: Arc::new(Mutex::new(())),
             starting_cancel: Arc::new(StdMutex::new(None)),
             generation: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Returns whether the streamer currently holds an active connection.
+    #[must_use]
+    pub fn is_connected(&self) -> bool {
+        *self.status_tx.borrow()
+    }
+
+    /// Subscribes to observable connection-status transitions (`true` when
+    /// connected, `false` when disconnected or when an upstream `PRICE:`
+    /// subscription closes/is refused).
+    ///
+    /// After a refusal the streamer is stopped, so calling [`remove`](Self::remove)
+    /// only takes the refused EPIC out of the list; call [`start`](Self::start)
+    /// again to resume streaming the remaining EPICs.
+    #[must_use]
+    pub fn subscribe_status(&self) -> watch::Receiver<bool> {
+        self.status_tx.subscribe()
     }
 
     /// Adds a market EPIC to the subscription list.
@@ -211,8 +252,7 @@ impl DynamicMarketStreamer {
         drop(epics); // Release lock
 
         // If already connected, reconnect with new list
-        let is_connected = *self.is_connected.read().await;
-        if is_connected {
+        if self.is_connected() {
             self.reconnect().await?;
         }
 
@@ -248,11 +288,8 @@ impl DynamicMarketStreamer {
         drop(epics); // Release lock
 
         // If already connected and something was removed, reconnect
-        if was_removed {
-            let is_connected = *self.is_connected.read().await;
-            if is_connected {
-                self.reconnect().await?;
-            }
+        if was_removed && self.is_connected() {
+            self.reconnect().await?;
         }
 
         Ok(())
@@ -293,7 +330,7 @@ impl DynamicMarketStreamer {
             Ok(g) => g.is_some(),
             Err(p) => p.into_inner().is_some(),
         };
-        let active = *self.is_connected.read().await || is_starting;
+        let active = self.is_connected() || is_starting;
         if active {
             self.reconnect().await?;
         }
@@ -384,7 +421,7 @@ impl DynamicMarketStreamer {
             self.stopped_signal.read().await.clone()
         };
 
-        *self.is_connected.write().await = false;
+        let _ = self.status_tx.send_replace(false);
 
         let mut close_error = None;
         if let Some(mut stopped) = stopped {
@@ -453,6 +490,61 @@ impl DynamicMarketStreamer {
         self.start_internal(Some(stopped_generation)).await
     }
 
+    /// Spawns the forwarding task from an upstream `PRICE:` receiver into the
+    /// shared consumer channel. If the upstream stream closes while
+    /// `my_generation` is still current (for example, IG refused an item), it
+    /// updates the observable status to `false` and signals `shutdown` so the
+    /// connection task tears down instead of leaving callers waiting forever.
+    fn spawn_forwarder_with_tx(
+        &self,
+        price_tx: &Option<mpsc::UnboundedSender<PriceData>>,
+        mut receiver: mpsc::UnboundedReceiver<PriceData>,
+        signal: Arc<Notify>,
+        my_generation: u64,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let fwd_generation = Arc::clone(&self.generation);
+        let fwd_status = Arc::clone(&self.status_tx);
+        price_tx.as_ref().map(|tx| {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                while let Some(price_data) = receiver.recv().await {
+                    if fwd_generation.load(Ordering::SeqCst) != my_generation {
+                        break;
+                    }
+                    if tx.send(price_data).is_err() {
+                        warn!("Failed to send price update: receiver dropped");
+                        break;
+                    }
+                }
+                if fwd_generation.load(Ordering::SeqCst) == my_generation {
+                    warn!(
+                        "PRICE subscription stream closed unexpectedly; signalling streamer shutdown"
+                    );
+                    let _ = fwd_status.send_replace(false);
+                    signal.notify_one();
+                }
+                debug!("Subscription forwarding task ended");
+            })
+        })
+    }
+
+    /// Publishes the connected status and spawns the forwarding task for a
+    /// live upstream `PRICE:` receiver without any `.await` points. Publishing
+    /// `true` *before* spawning the forwarder guarantees that an
+    /// immediately-closed upstream receiver transitions `status_tx` from
+    /// `true` → `false` and cannot have its disconnect overwritten back to
+    /// `true`.
+    fn activate_forwarder_with_tx(
+        &self,
+        price_tx: &Option<mpsc::UnboundedSender<PriceData>>,
+        receiver: mpsc::UnboundedReceiver<PriceData>,
+        signal: Arc<Notify>,
+        my_generation: u64,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let _ = self.status_tx.send_replace(true);
+        self.spawn_forwarder_with_tx(price_tx, receiver, signal, my_generation)
+    }
+
     /// Internal method to start a connection without holding `lifecycle_lock`
     /// across network I/O.
     ///
@@ -474,7 +566,7 @@ impl DynamicMarketStreamer {
                     Ok(g) => g.is_some(),
                     Err(p) => p.into_inner().is_some(),
                 };
-                if *self.is_connected.read().await || already_starting {
+                if self.is_connected() || already_starting {
                     debug!(
                         "DynamicMarketStreamer is already connected or starting; ignoring duplicate start"
                     );
@@ -553,8 +645,11 @@ impl DynamicMarketStreamer {
                     Ok(None)
                 }
                 res = async {
-                    let mut new_client = StreamerClient::new().await?;
-                    let receiver = new_client.market_subscribe(epics, fields).await?;
+                    let mut new_client = match &self.client {
+                        Some(client) => StreamerClient::with_client(client).await?,
+                        None => StreamerClient::new().await?,
+                    };
+                    let receiver = new_client.price_subscribe(epics, fields).await?;
                     Ok::<_, AppError>((new_client, receiver))
                 } => res.map(Some),
             };
@@ -594,43 +689,31 @@ impl DynamicMarketStreamer {
                         debug!("EPIC set changed during startup; reconciling with updated list");
                         PublishDecision::Retry(new_client, receiver)
                     } else {
-                        let mut is_connected_guard = self.is_connected.write().await;
                         let price_tx_guard = self.price_tx.read().await;
                         let mut shutdown_guard = self.shutdown_signal.write().await;
                         let mut stopped_guard = self.stopped_signal.write().await;
 
                         // No `.await` points remain before publication finishes.
-                        *is_connected_guard = true;
-
-                        let mut receiver = receiver;
-                        // Forward updates to the main channel. Guarded by
-                        // generation so a superseded forwarder can never emit
-                        // duplicate ticks.
-                        let gen_ref = Arc::clone(&self.generation);
-                        let forwarder = price_tx_guard.as_ref().map(|tx| {
-                            let tx = tx.clone();
-                            tokio::spawn(async move {
-                                while let Some(price_data) = receiver.recv().await {
-                                    if gen_ref.load(Ordering::SeqCst) != my_generation {
-                                        break;
-                                    }
-                                    if tx.send(price_data).is_err() {
-                                        warn!("Failed to send price update: receiver dropped");
-                                        break;
-                                    }
-                                }
-                                debug!("Subscription forwarding task ended");
-                            })
-                        });
-
                         // Create new shutdown signal and its completion handshake
+                        // before spawning the forwarder so an upstream subscription
+                        // refusal/closure signals shutdown.
                         let signal = Arc::new(Notify::new());
                         let (stopped_tx, stopped_rx) = tokio::sync::watch::channel(None);
                         *shutdown_guard = Some(Arc::clone(&signal));
                         *stopped_guard = Some(stopped_rx);
 
+                        // Publish `true` BEFORE spawning the forwarder so an
+                        // immediately-closed upstream receiver transitions
+                        // `true` → `false` and cannot be overwritten back to `true`.
+                        let forwarder = self.activate_forwarder_with_tx(
+                            &price_tx_guard,
+                            receiver,
+                            Arc::clone(&signal),
+                            my_generation,
+                        );
+
                         // Spawn connection task in background
-                        let is_connected = Arc::clone(&self.is_connected);
+                        let status_tx = Arc::clone(&self.status_tx);
                         let generation = Arc::clone(&self.generation);
 
                         tokio::spawn(async move {
@@ -648,7 +731,7 @@ impl DynamicMarketStreamer {
                             };
 
                             if generation.load(Ordering::SeqCst) == my_generation {
-                                *is_connected.write().await = false;
+                                let _ = status_tx.send_replace(false);
                             }
 
                             match result {
@@ -778,11 +861,12 @@ impl DynamicMarketStreamer {
 impl Clone for DynamicMarketStreamer {
     fn clone(&self) -> Self {
         Self {
+            client: self.client.clone(),
             epics: Arc::clone(&self.epics),
             fields: self.fields.clone(),
             price_tx: Arc::clone(&self.price_tx),
             price_rx: Arc::clone(&self.price_rx),
-            is_connected: Arc::clone(&self.is_connected),
+            status_tx: Arc::clone(&self.status_tx),
             shutdown_signal: Arc::clone(&self.shutdown_signal),
             stopped_signal: Arc::clone(&self.stopped_signal),
             lifecycle_lock: Arc::clone(&self.lifecycle_lock),
@@ -897,18 +981,18 @@ mod tests {
 
         // A freshly constructed streamer starts disconnected.
         assert!(
-            !*streamer.is_connected.read().await,
+            !streamer.is_connected(),
             "a new streamer must start disconnected"
         );
 
         // Simulate the connected state that `start_internal` establishes on a
         // successful connection (offline: we set the same internal fields a live
         // connection would).
-        *streamer.is_connected.write().await = true;
+        let _ = streamer.status_tx.send_replace(true);
         let signal = Arc::new(Notify::new());
         *streamer.shutdown_signal.write().await = Some(Arc::clone(&signal));
         assert!(
-            *streamer.is_connected.read().await,
+            streamer.is_connected(),
             "streamer should report connected once a connection is live"
         );
 
@@ -916,7 +1000,7 @@ mod tests {
         let result = streamer.disconnect().await;
         assert!(result.is_ok(), "disconnect should succeed: {result:?}");
         assert!(
-            !*streamer.is_connected.read().await,
+            !streamer.is_connected(),
             "disconnect must transition the streamer back to disconnected"
         );
     }
@@ -926,7 +1010,7 @@ mod tests {
         let mut streamer = DynamicMarketStreamer::new(HashSet::new());
 
         // Simulate a live connection with a parked shutdown waiter.
-        *streamer.is_connected.write().await = true;
+        let _ = streamer.status_tx.send_replace(true);
         let signal = Arc::new(Notify::new());
         *streamer.shutdown_signal.write().await = Some(Arc::clone(&signal));
         let waiter = tokio::spawn(async move { signal.notified().await });
@@ -935,7 +1019,7 @@ mod tests {
 
         assert!(result.is_ok(), "disconnect should succeed: {result:?}");
         assert!(
-            !*streamer.is_connected.read().await,
+            !streamer.is_connected(),
             "disconnect must mark the streamer disconnected"
         );
         // With a stored permit the waiter wakes deterministically.
@@ -954,7 +1038,7 @@ mod tests {
         // Simulate a live connection subscribed to a single EPIC, with a
         // shutdown signal a connection task would be parked on.
         streamer.epics.write().await.insert(TEST_EPIC.to_string());
-        *streamer.is_connected.write().await = true;
+        let _ = streamer.status_tx.send_replace(true);
         let signal = Arc::new(Notify::new());
         *streamer.shutdown_signal.write().await = Some(Arc::clone(&signal));
 
@@ -997,7 +1081,7 @@ mod tests {
             "EPIC set should be empty after clear"
         );
         assert!(
-            !*streamer.is_connected.read().await,
+            !streamer.is_connected(),
             "should not report connected when it never was"
         );
     }
@@ -1009,7 +1093,7 @@ mod tests {
         // Simulate a live connection: one EPIC, connected, and a shutdown
         // signal that a connection task would be parked on.
         streamer.epics.write().await.insert(TEST_EPIC.to_string());
-        *streamer.is_connected.write().await = true;
+        let _ = streamer.status_tx.send_replace(true);
         let signal = Arc::new(Notify::new());
         *streamer.shutdown_signal.write().await = Some(Arc::clone(&signal));
 
@@ -1024,7 +1108,7 @@ mod tests {
             "EPIC set should be empty after clear"
         );
         assert!(
-            !*streamer.is_connected.read().await,
+            !streamer.is_connected(),
             "clear must mark the streamer disconnected so data flow stops"
         );
         // clear() must have signalled the live connection to shut down. With a
@@ -1046,26 +1130,26 @@ mod tests {
 
         // A newer connection has come up: bump the generation and mark connected.
         let newer = streamer.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        *streamer.is_connected.write().await = true;
+        let _ = streamer.status_tx.send_replace(true);
 
         // An older task captured an earlier generation.
         let older = newer - 1;
 
         // Replicate the task's exit guard for the superseded (older) generation.
         if streamer.generation.load(Ordering::SeqCst) == older {
-            *streamer.is_connected.write().await = false;
+            let _ = streamer.status_tx.send_replace(false);
         }
         assert!(
-            *streamer.is_connected.read().await,
+            streamer.is_connected(),
             "a superseded generation must not clear is_connected on the newer one"
         );
 
         // The current generation's own teardown still clears it.
         if streamer.generation.load(Ordering::SeqCst) == newer {
-            *streamer.is_connected.write().await = false;
+            let _ = streamer.status_tx.send_replace(false);
         }
         assert!(
-            !*streamer.is_connected.read().await,
+            !streamer.is_connected(),
             "the current generation's teardown must clear is_connected"
         );
     }
@@ -1077,7 +1161,7 @@ mod tests {
     async fn test_start_is_idempotent_when_connected_and_disconnect_awaits_handshake() {
         let mut streamer = DynamicMarketStreamer::new(HashSet::new());
         streamer.epics.write().await.insert(TEST_EPIC.to_string());
-        *streamer.is_connected.write().await = true;
+        let _ = streamer.status_tx.send_replace(true);
         let gen_before = streamer.generation.fetch_add(1, Ordering::SeqCst) + 1;
 
         let signal = Arc::new(Notify::new());
@@ -1103,7 +1187,7 @@ mod tests {
             .await
             .expect("disconnect completes within timeout")
             .expect("disconnect succeeds");
-        assert!(!*streamer.is_connected.read().await);
+        assert!(!streamer.is_connected());
         conn_task.await.expect("mock connection task exited");
     }
 
@@ -1113,7 +1197,7 @@ mod tests {
     #[tokio::test]
     async fn test_disconnect_surfaces_dropped_teardown_sender_and_invalidates_generation() {
         let mut streamer = DynamicMarketStreamer::new(HashSet::new());
-        *streamer.is_connected.write().await = true;
+        let _ = streamer.status_tx.send_replace(true);
         let gen_before = streamer.generation.fetch_add(1, Ordering::SeqCst) + 1;
 
         let signal = Arc::new(Notify::new());
@@ -1137,7 +1221,7 @@ mod tests {
             gen_before,
             "generation must be invalidated so surviving forwarders stop publishing"
         );
-        assert!(!*streamer.is_connected.read().await);
+        assert!(!streamer.is_connected());
         conn_task.await.expect("mock connection task exited");
     }
 
@@ -1191,7 +1275,7 @@ mod tests {
             .start_internal(Some(stopped_gen))
             .await
             .expect("stale start_internal aborts cleanly");
-        assert!(!*streamer.is_connected.read().await);
+        assert!(!streamer.is_connected());
         assert!(streamer.starting_cancel.lock().expect("lock").is_none());
     }
 
@@ -1236,7 +1320,7 @@ mod tests {
     #[tokio::test]
     async fn test_aborted_disconnect_preserves_teardown_wait_for_second_caller() {
         let streamer = DynamicMarketStreamer::new(HashSet::new());
-        *streamer.is_connected.write().await = true;
+        let _ = streamer.status_tx.send_replace(true);
 
         let signal = Arc::new(Notify::new());
         let release_teardown = Arc::new(Notify::new());
@@ -1311,7 +1395,7 @@ mod tests {
     #[tokio::test]
     async fn test_disconnect_surfaces_failed_transport_close() {
         let mut streamer = DynamicMarketStreamer::new(HashSet::new());
-        *streamer.is_connected.write().await = true;
+        let _ = streamer.status_tx.send_replace(true);
 
         let signal = Arc::new(Notify::new());
         let (stopped_tx, stopped_rx) = tokio::sync::watch::channel(None);
@@ -1341,7 +1425,7 @@ mod tests {
     async fn test_reconnect_continues_after_failed_transport_close() {
         let streamer = DynamicMarketStreamer::new(HashSet::new());
         streamer.epics.write().await.insert(TEST_EPIC.to_string());
-        *streamer.is_connected.write().await = true;
+        let _ = streamer.status_tx.send_replace(true);
         let gen_before = streamer.generation.fetch_add(1, Ordering::SeqCst) + 1;
 
         let signal = Arc::new(Notify::new());
@@ -1366,5 +1450,78 @@ mod tests {
         assert!(streamer.stopped_signal.read().await.is_none());
         assert_ne!(streamer.generation.load(Ordering::SeqCst), gen_before);
         conn_task.await.expect("mock connection task exited");
+    }
+
+    #[tokio::test]
+    async fn test_upstream_stream_closure_updates_observable_status_and_signals_shutdown() {
+        let streamer = DynamicMarketStreamer::new(HashSet::new());
+        let mut status_rx = streamer.subscribe_status();
+        let my_gen = streamer.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = streamer.status_tx.send_replace(true);
+        assert!(streamer.is_connected());
+
+        let (upstream_tx, upstream_rx) = tokio::sync::mpsc::unbounded_channel();
+        let signal = Arc::new(Notify::new());
+        let waiter = tokio::spawn({
+            let signal = Arc::clone(&signal);
+            async move { signal.notified().await }
+        });
+
+        let price_tx = streamer.price_tx.read().await;
+        let forwarder = streamer
+            .spawn_forwarder_with_tx(&price_tx, upstream_rx, Arc::clone(&signal), my_gen)
+            .expect("forwarder spawned");
+        drop(price_tx);
+
+        // Dropping the upstream sender simulates an IG refusal/subscription close.
+        drop(upstream_tx);
+
+        tokio::time::timeout(Duration::from_secs(1), forwarder)
+            .await
+            .expect("forwarder exited promptly")
+            .expect("forwarder joined");
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("shutdown signal fired on upstream closure")
+            .expect("waiter joined");
+
+        assert!(!streamer.is_connected());
+        let _ = status_rx.changed().await;
+        assert!(!*status_rx.borrow());
+    }
+
+    /// Regression: when the upstream `PRICE:` receiver is already closed
+    /// before startup finishes activating the stream, publishing `true`
+    /// before spawning the forwarder guarantees status watchers end on `false`
+    /// even if the connection teardown task has not run yet.
+    #[tokio::test]
+    async fn test_already_closed_upstream_receiver_ends_disconnected() {
+        let streamer = DynamicMarketStreamer::new(HashSet::new());
+        let mut status_rx = streamer.subscribe_status();
+        let my_gen = streamer.generation.fetch_add(1, Ordering::SeqCst) + 1;
+
+        let (upstream_tx, upstream_rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(upstream_tx);
+        let signal = Arc::new(Notify::new());
+
+        let price_tx = streamer.price_tx.read().await;
+        let forwarder = streamer
+            .activate_forwarder_with_tx(&price_tx, upstream_rx, Arc::clone(&signal), my_gen)
+            .expect("forwarder spawned");
+        drop(price_tx);
+
+        tokio::time::timeout(Duration::from_secs(1), forwarder)
+            .await
+            .expect("forwarder exited promptly")
+            .expect("forwarder joined");
+
+        assert!(
+            !streamer.is_connected(),
+            "already-closed upstream receiver must end disconnected"
+        );
+        assert!(
+            !*status_rx.borrow_and_update(),
+            "status watcher must observe final false state"
+        );
     }
 }

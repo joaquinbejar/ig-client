@@ -1,8 +1,6 @@
 use crate::presentation::instrument::InstrumentType;
-use crate::presentation::serialization::{string_as_bool_opt, string_as_float_opt};
 use pretty_simple_display::{DebugPretty, DisplaySimple};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 
 /// Model for a market instrument with enhanced deserialization
 #[derive(DebugPretty, DisplaySimple, Clone, Serialize, Deserialize, PartialEq)]
@@ -536,119 +534,6 @@ pub enum MarketState {
     OnAuctionNoEdits,
 }
 
-/// Representation of market data received from the IG Markets streaming API
-#[derive(DebugPretty, DisplaySimple, Clone, Serialize, Deserialize, Default)]
-pub struct PresentationMarketData {
-    /// Name of the item this data belongs to
-    pub item_name: String,
-    /// Position of the item in the subscription
-    pub item_pos: usize,
-    /// All market fields
-    pub fields: MarketFields,
-    /// Fields that have changed in this update
-    pub changed_fields: MarketFields,
-    /// Whether this is a snapshot or an update
-    pub is_snapshot: bool,
-}
-
-impl PresentationMarketData {
-    /// Builds a [`PresentationMarketData`] from pre-extracted streaming fields.
-    ///
-    /// This is transport-agnostic: it takes plain field maps rather than a
-    /// Lightstreamer `ItemUpdate`, so the presentation layer carries no
-    /// dependency on the streaming transport. The `ItemUpdate` adapter lives in
-    /// `application::streaming_convert` (feature `streaming`).
-    ///
-    /// # Arguments
-    /// * `item_name` - Subscription item name (`None` when subscribed by position)
-    /// * `item_pos` - 1-based position of the item in the subscription
-    /// * `is_snapshot` - Whether this update is a snapshot
-    /// * `fields` - Current field values for the item
-    /// * `changed_fields` - Field values that changed in this update
-    ///
-    /// # Returns
-    /// * `Result<Self, String>` - The converted MarketData or an error message
-    pub fn from_fields(
-        item_name: Option<&str>,
-        item_pos: usize,
-        is_snapshot: bool,
-        fields: &HashMap<String, Option<String>>,
-        changed_fields: &HashMap<String, Option<String>>,
-    ) -> Result<Self, String> {
-        let fields = Self::create_market_fields(fields)?;
-        let changed_fields = Self::create_market_fields(changed_fields)?;
-
-        Ok(PresentationMarketData {
-            item_name: item_name.unwrap_or_default().to_string(),
-            item_pos,
-            fields,
-            changed_fields,
-            is_snapshot,
-        })
-    }
-
-    /// Helper method to create MarketFields from a HashMap of field values
-    ///
-    /// # Arguments
-    /// * `fields_map` - HashMap containing field names and their string values
-    ///
-    /// # Returns
-    /// * `Result<MarketFields, String>` - The parsed MarketFields or an error message
-    fn create_market_fields(
-        fields_map: &HashMap<String, Option<String>>,
-    ) -> Result<MarketFields, String> {
-        // Helper function to safely get a field value
-        let get_field = |key: &str| -> Option<String> { fields_map.get(key).cloned().flatten() };
-
-        // Parse market state
-        let market_state = match get_field("MARKET_STATE").as_deref() {
-            Some("closed") => Some(MarketState::Closed),
-            Some("offline") => Some(MarketState::Offline),
-            Some("tradeable") => Some(MarketState::Tradeable),
-            Some("edit") => Some(MarketState::Edit),
-            Some("auction") => Some(MarketState::Auction),
-            Some("auction_no_edit") => Some(MarketState::AuctionNoEdit),
-            Some("suspended") => Some(MarketState::Suspended),
-            Some("on_auction") => Some(MarketState::OnAuction),
-            Some("on_auction_no_edit") => Some(MarketState::OnAuctionNoEdits),
-            Some(unknown) => return Err(format!("Unknown market state: {unknown}")),
-            None => None,
-        };
-
-        // Parse boolean field
-        let market_delay = match get_field("MARKET_DELAY").as_deref() {
-            Some("0") => Some(false),
-            Some("1") => Some(true),
-            Some(val) => return Err(format!("Invalid MARKET_DELAY value: {val}")),
-            None => None,
-        };
-
-        // Helper function to parse float values
-        let parse_float = |key: &str| -> Result<Option<f64>, String> {
-            match get_field(key) {
-                Some(val) if !val.is_empty() => val
-                    .parse::<f64>()
-                    .map(Some)
-                    .map_err(|_| format!("Failed to parse {key} as float: {val}")),
-                _ => Ok(None),
-            }
-        };
-
-        Ok(MarketFields {
-            mid_open: parse_float("MID_OPEN")?,
-            high: parse_float("HIGH")?,
-            offer: parse_float("OFFER")?,
-            change: parse_float("CHANGE")?,
-            market_delay,
-            low: parse_float("LOW")?,
-            bid: parse_float("BID")?,
-            change_pct: parse_float("CHANGE_PCT")?,
-            market_state,
-            update_time: get_field("UPDATE_TIME"),
-        })
-    }
-}
-
 /// Represents a category of instruments in the IG Markets API
 #[derive(DebugPretty, DisplaySimple, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct Category {
@@ -813,68 +698,6 @@ pub struct CategoryInstrumentsMetadata {
         skip_serializing_if = "Option::is_none"
     )]
     pub total_results: Option<i64>,
-}
-
-/// Fields containing market price and status information
-#[derive(DebugPretty, DisplaySimple, Clone, Serialize, Deserialize, Default, PartialEq)]
-pub struct MarketFields {
-    /// The mid-open price of the market
-    #[serde(rename = "MID_OPEN")]
-    #[serde(with = "string_as_float_opt")]
-    #[serde(default)]
-    pub mid_open: Option<f64>,
-
-    /// The highest price reached by the market in the current trading session
-    #[serde(rename = "HIGH")]
-    #[serde(with = "string_as_float_opt")]
-    #[serde(default)]
-    pub high: Option<f64>,
-
-    /// The current offer (ask) price of the market
-    #[serde(rename = "OFFER")]
-    #[serde(with = "string_as_float_opt")]
-    #[serde(default)]
-    pub offer: Option<f64>,
-
-    /// The absolute price change since the previous close
-    #[serde(rename = "CHANGE")]
-    #[serde(with = "string_as_float_opt")]
-    #[serde(default)]
-    pub change: Option<f64>,
-
-    /// Indicates if there is a delay in market data
-    #[serde(rename = "MARKET_DELAY")]
-    #[serde(with = "string_as_bool_opt")]
-    #[serde(default)]
-    pub market_delay: Option<bool>,
-
-    /// The lowest price reached by the market in the current trading session
-    #[serde(rename = "LOW")]
-    #[serde(with = "string_as_float_opt")]
-    #[serde(default)]
-    pub low: Option<f64>,
-
-    /// The current bid price of the market
-    #[serde(rename = "BID")]
-    #[serde(with = "string_as_float_opt")]
-    #[serde(default)]
-    pub bid: Option<f64>,
-
-    /// The percentage price change since the previous close
-    #[serde(rename = "CHANGE_PCT")]
-    #[serde(with = "string_as_float_opt")]
-    #[serde(default)]
-    pub change_pct: Option<f64>,
-
-    /// The current state of the market (e.g., Tradeable, Closed, etc.)
-    #[serde(rename = "MARKET_STATE")]
-    #[serde(default)]
-    pub market_state: Option<MarketState>,
-
-    /// The timestamp of the last market update
-    #[serde(rename = "UPDATE_TIME")]
-    #[serde(default)]
-    pub update_time: Option<String>,
 }
 
 #[cfg(test)]
@@ -1055,29 +878,6 @@ mod tests {
         };
         assert_eq!(distance.unit, Some(StepUnit::Points));
         assert_eq!(distance.value, Some(1.5));
-    }
-
-    #[test]
-    fn test_market_fields_default() {
-        let fields = MarketFields::default();
-        assert!(fields.mid_open.is_none());
-        assert!(fields.high.is_none());
-        assert!(fields.offer.is_none());
-        assert!(fields.change.is_none());
-        assert!(fields.market_delay.is_none());
-        assert!(fields.low.is_none());
-        assert!(fields.bid.is_none());
-        assert!(fields.change_pct.is_none());
-        assert!(fields.market_state.is_none());
-        assert!(fields.update_time.is_none());
-    }
-
-    #[test]
-    fn test_presentation_market_data_default() {
-        let data = PresentationMarketData::default();
-        assert!(data.item_name.is_empty());
-        assert_eq!(data.item_pos, 0);
-        assert!(!data.is_snapshot);
     }
 
     #[test]
@@ -1422,100 +1222,5 @@ mod tests {
         assert_eq!(currency.code, "USD");
         assert_eq!(currency.symbol, Some("$".to_string()));
         assert_eq!(currency.is_default, Some(true));
-    }
-
-    #[test]
-    fn test_create_market_fields_with_valid_data() {
-        let mut fields_map: HashMap<String, Option<String>> = HashMap::new();
-        fields_map.insert("BID".to_string(), Some("100.5".to_string()));
-        fields_map.insert("OFFER".to_string(), Some("101.0".to_string()));
-        fields_map.insert("HIGH".to_string(), Some("102.0".to_string()));
-        fields_map.insert("LOW".to_string(), Some("99.0".to_string()));
-        fields_map.insert("CHANGE".to_string(), Some("1.5".to_string()));
-        fields_map.insert("CHANGE_PCT".to_string(), Some("1.5".to_string()));
-        fields_map.insert("MARKET_STATE".to_string(), Some("tradeable".to_string()));
-        fields_map.insert("MARKET_DELAY".to_string(), Some("0".to_string()));
-        fields_map.insert("UPDATE_TIME".to_string(), Some("12:30:00".to_string()));
-
-        let result = PresentationMarketData::create_market_fields(&fields_map);
-        assert!(result.is_ok());
-
-        let fields = result.expect("should parse");
-        assert_eq!(fields.bid, Some(100.5));
-        assert_eq!(fields.offer, Some(101.0));
-        assert_eq!(fields.high, Some(102.0));
-        assert_eq!(fields.low, Some(99.0));
-        assert_eq!(fields.change, Some(1.5));
-        assert_eq!(fields.market_state, Some(MarketState::Tradeable));
-        assert_eq!(fields.market_delay, Some(false));
-        assert_eq!(fields.update_time, Some("12:30:00".to_string()));
-    }
-
-    #[test]
-    fn test_create_market_fields_with_empty_map() {
-        let fields_map: HashMap<String, Option<String>> = HashMap::new();
-        let result = PresentationMarketData::create_market_fields(&fields_map);
-        assert!(result.is_ok());
-
-        let fields = result.expect("should parse");
-        assert!(fields.bid.is_none());
-        assert!(fields.offer.is_none());
-    }
-
-    #[test]
-    fn test_create_market_fields_invalid_market_state() {
-        let mut fields_map: HashMap<String, Option<String>> = HashMap::new();
-        fields_map.insert(
-            "MARKET_STATE".to_string(),
-            Some("invalid_state".to_string()),
-        );
-
-        let result = PresentationMarketData::create_market_fields(&fields_map);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_create_market_fields_invalid_market_delay() {
-        let mut fields_map: HashMap<String, Option<String>> = HashMap::new();
-        fields_map.insert("MARKET_DELAY".to_string(), Some("invalid".to_string()));
-
-        let result = PresentationMarketData::create_market_fields(&fields_map);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_create_market_fields_all_market_states() {
-        let states = vec![
-            ("closed", MarketState::Closed),
-            ("offline", MarketState::Offline),
-            ("tradeable", MarketState::Tradeable),
-            ("edit", MarketState::Edit),
-            ("auction", MarketState::Auction),
-            ("auction_no_edit", MarketState::AuctionNoEdit),
-            ("suspended", MarketState::Suspended),
-            ("on_auction", MarketState::OnAuction),
-            ("on_auction_no_edit", MarketState::OnAuctionNoEdits),
-        ];
-
-        for (state_str, expected_state) in states {
-            let mut fields_map: HashMap<String, Option<String>> = HashMap::new();
-            fields_map.insert("MARKET_STATE".to_string(), Some(state_str.to_string()));
-
-            let result = PresentationMarketData::create_market_fields(&fields_map);
-            assert!(result.is_ok(), "Failed for state: {}", state_str);
-            let fields = result.expect("should parse");
-            assert_eq!(fields.market_state, Some(expected_state));
-        }
-    }
-
-    #[test]
-    fn test_market_delay_values() {
-        let mut fields_map: HashMap<String, Option<String>> = HashMap::new();
-        fields_map.insert("MARKET_DELAY".to_string(), Some("1".to_string()));
-
-        let result = PresentationMarketData::create_market_fields(&fields_map);
-        assert!(result.is_ok());
-        let fields = result.expect("should parse");
-        assert_eq!(fields.market_delay, Some(true));
     }
 }

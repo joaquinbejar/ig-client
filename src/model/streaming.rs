@@ -8,8 +8,8 @@
 //!
 //! This module provides enums and helper functions for working with streaming
 //! subscriptions in the IG Markets API. It includes field definitions for:
-//! - Market data (prices, market state)
 //! - Price data (detailed bid/ask levels)
+//! - Chart data (ticks and candles)
 //! - Account data (P&L, margin, equity)
 
 use serde::{Deserialize, Serialize};
@@ -18,77 +18,6 @@ use serde::{Deserialize, Serialize};
 #[cfg(any(feature = "streaming", test))]
 use std::collections::HashSet;
 use std::fmt::{Debug, Display};
-
-/// Streaming market fields available for market subscriptions.
-///
-/// These fields represent the various market data points that can be subscribed to
-/// in the IG Markets streaming API for market updates.
-#[derive(Clone, Deserialize, Serialize, PartialEq, Eq, Default, Hash)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum StreamingMarketField {
-    /// Mid open price
-    MidOpen,
-    /// High price
-    High,
-    /// Low price
-    Low,
-    /// Price change
-    Change,
-    /// Percentage change
-    ChangePct,
-    /// Last update time
-    UpdateTime,
-    /// Market delay in milliseconds
-    MarketDelay,
-    /// Market state (e.g., TRADEABLE, CLOSED)
-    MarketState,
-    /// Bid price
-    Bid,
-    /// Offer/Ask price
-    #[default]
-    Offer,
-}
-
-impl Debug for StreamingMarketField {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let field_name = match self {
-            StreamingMarketField::MidOpen => "MID_OPEN",
-            StreamingMarketField::High => "HIGH",
-            StreamingMarketField::Low => "LOW",
-            StreamingMarketField::Change => "CHANGE",
-            StreamingMarketField::ChangePct => "CHANGE_PCT",
-            StreamingMarketField::UpdateTime => "UPDATE_TIME",
-            StreamingMarketField::MarketDelay => "MARKET_DELAY",
-            StreamingMarketField::MarketState => "MARKET_STATE",
-            StreamingMarketField::Bid => "BID",
-            StreamingMarketField::Offer => "OFFER",
-        };
-        write!(f, "{}", field_name)
-    }
-}
-
-impl Display for StreamingMarketField {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:?}", self)
-    }
-}
-
-/// Constructs a vector of serialized streaming market field names from a given set of `StreamingMarketField`.
-///
-/// # Arguments
-///
-/// * `fields` - A reference to a `HashSet` containing `StreamingMarketField` items that need to be serialized.
-///
-/// # Returns
-///
-/// A `Vec<String>` where each `String` is the exact IG Lightstreamer wire name
-/// of a `StreamingMarketField` from the input set.
-#[cfg(feature = "streaming")]
-pub(crate) fn get_streaming_market_fields(fields: &HashSet<StreamingMarketField>) -> Vec<String> {
-    // `Display` (via the `Debug` impl above) emits the exact IG Lightstreamer
-    // wire field name for every variant, so no fallible serialization is needed.
-    fields.iter().map(|field| field.to_string()).collect()
-}
 
 /// Streaming price fields available for price subscriptions.
 ///
@@ -600,76 +529,6 @@ pub(crate) fn get_streaming_chart_fields(fields: &HashSet<StreamingChartField>) 
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_streaming_market_field_default() {
-        let field = StreamingMarketField::default();
-        assert_eq!(field, StreamingMarketField::Offer);
-    }
-
-    #[test]
-    fn test_streaming_market_field_debug() {
-        assert_eq!(format!("{:?}", StreamingMarketField::Bid), "BID");
-        assert_eq!(format!("{:?}", StreamingMarketField::Offer), "OFFER");
-        assert_eq!(format!("{:?}", StreamingMarketField::High), "HIGH");
-        assert_eq!(format!("{:?}", StreamingMarketField::Low), "LOW");
-        assert_eq!(format!("{:?}", StreamingMarketField::Change), "CHANGE");
-        assert_eq!(
-            format!("{:?}", StreamingMarketField::ChangePct),
-            "CHANGE_PCT"
-        );
-        assert_eq!(
-            format!("{:?}", StreamingMarketField::UpdateTime),
-            "UPDATE_TIME"
-        );
-        assert_eq!(
-            format!("{:?}", StreamingMarketField::MarketDelay),
-            "MARKET_DELAY"
-        );
-        assert_eq!(
-            format!("{:?}", StreamingMarketField::MarketState),
-            "MARKET_STATE"
-        );
-        assert_eq!(format!("{:?}", StreamingMarketField::MidOpen), "MID_OPEN");
-    }
-
-    #[test]
-    fn test_streaming_market_field_display() {
-        assert_eq!(format!("{}", StreamingMarketField::Bid), "BID");
-        assert_eq!(format!("{}", StreamingMarketField::Offer), "OFFER");
-    }
-
-    #[cfg(feature = "streaming")]
-    #[test]
-    fn test_get_streaming_market_fields_empty() {
-        let fields: HashSet<StreamingMarketField> = HashSet::new();
-        let result = get_streaming_market_fields(&fields);
-        assert!(result.is_empty());
-    }
-
-    #[cfg(feature = "streaming")]
-    #[test]
-    fn test_get_streaming_market_fields_single() {
-        let mut fields = HashSet::new();
-        fields.insert(StreamingMarketField::Bid);
-        let result = get_streaming_market_fields(&fields);
-        assert_eq!(result.len(), 1);
-        assert!(result.contains(&"BID".to_string()));
-    }
-
-    #[cfg(feature = "streaming")]
-    #[test]
-    fn test_get_streaming_market_fields_multiple() {
-        let mut fields = HashSet::new();
-        fields.insert(StreamingMarketField::Bid);
-        fields.insert(StreamingMarketField::Offer);
-        fields.insert(StreamingMarketField::High);
-        let result = get_streaming_market_fields(&fields);
-        assert_eq!(result.len(), 3);
-        assert!(result.contains(&"BID".to_string()));
-        assert!(result.contains(&"OFFER".to_string()));
-        assert!(result.contains(&"HIGH".to_string()));
-    }
-
     #[cfg(feature = "streaming")]
     #[test]
     fn test_get_streaming_account_data_fields_wire_names() {
@@ -797,17 +656,6 @@ mod tests {
     }
 
     #[test]
-    fn test_streaming_market_field_serialization() {
-        let field = StreamingMarketField::Bid;
-        let json = serde_json::to_string(&field).expect("serialize failed");
-        assert_eq!(json, "\"BID\"");
-
-        let deserialized: StreamingMarketField =
-            serde_json::from_str(&json).expect("deserialize failed");
-        assert_eq!(deserialized, StreamingMarketField::Bid);
-    }
-
-    #[test]
     fn test_streaming_account_field_serialization() {
         let field = StreamingAccountDataField::Pnl;
         let json = serde_json::to_string(&field).expect("serialize failed");
@@ -829,32 +677,6 @@ mod tests {
         assert_eq!(deserialized, StreamingChartField::Bid);
     }
 
-    #[test]
-    fn test_streaming_market_field_equality() {
-        let field1 = StreamingMarketField::Bid;
-        let field2 = StreamingMarketField::Bid;
-        let field3 = StreamingMarketField::Offer;
-
-        assert_eq!(field1, field2);
-        assert_ne!(field1, field3);
-    }
-
-    #[test]
-    fn test_streaming_market_field_hash() {
-        let mut set = HashSet::new();
-        set.insert(StreamingMarketField::Bid);
-        set.insert(StreamingMarketField::Bid); // Duplicate
-
-        assert_eq!(set.len(), 1);
-    }
-
-    #[test]
-    fn test_streaming_market_field_clone() {
-        let field = StreamingMarketField::High;
-        let cloned = field.clone();
-        assert_eq!(field, cloned);
-    }
-
     // Exhaustive wire-name pinning for every enum variant. Each variant's
     // JSON serialization, `Debug`, and `Display` must all agree on the exact
     // IG Lightstreamer field name, so any future rename fails loudly. This is
@@ -867,24 +689,6 @@ mod tests {
         assert_eq!(serialized, format!("\"{expected}\""));
         assert_eq!(format!("{field:?}"), expected);
         assert_eq!(format!("{field}"), expected);
-    }
-
-    #[test]
-    fn test_streaming_market_field_all_variants_wire_names() {
-        for (field, expected) in [
-            (StreamingMarketField::MidOpen, "MID_OPEN"),
-            (StreamingMarketField::High, "HIGH"),
-            (StreamingMarketField::Low, "LOW"),
-            (StreamingMarketField::Change, "CHANGE"),
-            (StreamingMarketField::ChangePct, "CHANGE_PCT"),
-            (StreamingMarketField::UpdateTime, "UPDATE_TIME"),
-            (StreamingMarketField::MarketDelay, "MARKET_DELAY"),
-            (StreamingMarketField::MarketState, "MARKET_STATE"),
-            (StreamingMarketField::Bid, "BID"),
-            (StreamingMarketField::Offer, "OFFER"),
-        ] {
-            assert_wire_name(&field, expected);
-        }
     }
 
     #[test]
@@ -969,19 +773,6 @@ mod tests {
     /// Every variant of every streaming field enum, so drift between the serde
     /// renames and the `Display`/`Debug` wire mapping can be checked
     /// exhaustively (see [`test_all_streaming_fields_serde_matches_display`]).
-    const ALL_MARKET_FIELDS: &[StreamingMarketField] = &[
-        StreamingMarketField::MidOpen,
-        StreamingMarketField::High,
-        StreamingMarketField::Low,
-        StreamingMarketField::Change,
-        StreamingMarketField::ChangePct,
-        StreamingMarketField::UpdateTime,
-        StreamingMarketField::MarketDelay,
-        StreamingMarketField::MarketState,
-        StreamingMarketField::Bid,
-        StreamingMarketField::Offer,
-    ];
-
     const ALL_ACCOUNT_FIELDS: &[StreamingAccountDataField] = &[
         StreamingAccountDataField::Pnl,
         StreamingAccountDataField::Deposit,
@@ -1135,9 +926,6 @@ mod tests {
 
     #[test]
     fn test_all_streaming_fields_serde_matches_display() {
-        for field in ALL_MARKET_FIELDS {
-            assert_serde_matches_display(field);
-        }
         for field in ALL_ACCOUNT_FIELDS {
             assert_serde_matches_display(field);
         }

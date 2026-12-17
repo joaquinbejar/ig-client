@@ -102,7 +102,7 @@ pub use crate::model::responses::*;
 
 // Streaming field selectors
 pub use crate::model::streaming::{
-    StreamingAccountDataField, StreamingChartField, StreamingMarketField, StreamingPriceField,
+    StreamingAccountDataField, StreamingChartField, StreamingPriceField,
 };
 
 // Utility helpers

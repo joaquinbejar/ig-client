@@ -308,8 +308,11 @@ use std::collections::HashSet;
 
 #[tokio::main]
 async fn main() -> Result<(), AppError> {
-    // Fields to receive on each market tick.
-    let fields = HashSet::from([StreamingMarketField::Bid, StreamingMarketField::Offer]);
+    // Fields to receive on each `PRICE` tick.
+    let fields = HashSet::from([
+        StreamingPriceField::BidPrice1,
+        StreamingPriceField::AskPrice1,
+    ]);
 
     // Synchronous construction — no `await`, no fallibility.
     let mut streamer = DynamicMarketStreamer::new(fields);
