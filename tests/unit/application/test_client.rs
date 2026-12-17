@@ -523,3 +523,93 @@ async fn test_market_navigation_404_returns_not_found_and_child_404_fails_hierar
         ));
     }
 }
+
+/// Regression for #138: `get_costs_history` collects valid multi-page responses
+/// in order and rejects a changing `totalPages` mid-traversal.
+#[tokio::test]
+async fn test_get_costs_history_validates_two_pages_and_shrinking_total() {
+    use ig_client::application::interfaces::costs::CostsService;
+    use wiremock::matchers::{method, path_regex, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let entry = |quote_ref: &str| {
+        serde_json::json!({
+            "type": "TRADE",
+            "date": "2026-01-01T10:00:00Z",
+            "instrumentName": "FTSE 100",
+            "epic": "IX.D.FTSE.DAILY.IP",
+            "indicativeQuoteReference": quote_ref
+        })
+    };
+
+    // 1) Valid two-page costs history -> both pages collected in order.
+    {
+        let server = MockServer::start().await;
+        let client = mock_oauth_client(&server, "ACC-COSTS-OK").await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/indicativecostsandcharges/history/from/.+/to/.+$"))
+            .and(query_param("pageNumber", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "pagination": {"pageSize": 200, "pageNumber": 1, "totalPages": 2, "totalElements": 2},
+                "costsAndChargesHistory": [entry("Q-1")]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/indicativecostsandcharges/history/from/.+/to/.+$"))
+            .and(query_param("pageNumber", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "pagination": {"pageSize": 200, "pageNumber": 2, "totalPages": 2, "totalElements": 2},
+                "costsAndChargesHistory": [entry("Q-2")]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let resp = client
+            .get_costs_history("2026-01-01T00:00:00", "2026-01-02T00:00:00")
+            .await
+            .expect("two-page costs history succeeds");
+        let refs: Vec<Option<&str>> = resp
+            .costs_and_charges_history
+            .iter()
+            .map(|e| e.indicative_quote_reference.as_deref())
+            .collect();
+        assert_eq!(refs, vec![Some("Q-1"), Some("Q-2")]);
+        assert_eq!(resp.pagination.page_number, 2);
+    }
+
+    // 2) Changing totalPages on page 2 (3 -> 2) -> HistoryPagination error.
+    {
+        let server = MockServer::start().await;
+        let client = mock_oauth_client(&server, "ACC-COSTS-SHRINK").await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/indicativecostsandcharges/history/from/.+/to/.+$"))
+            .and(query_param("pageNumber", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "pagination": {"pageSize": 200, "pageNumber": 1, "totalPages": 3, "totalElements": 3},
+                "costsAndChargesHistory": [entry("Q-1")]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/indicativecostsandcharges/history/from/.+/to/.+$"))
+            .and(query_param("pageNumber", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "pagination": {"pageSize": 200, "pageNumber": 2, "totalPages": 2, "totalElements": 2},
+                "costsAndChargesHistory": [entry("Q-2")]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        assert!(matches!(
+            client
+                .get_costs_history("2026-01-01T00:00:00", "2026-01-02T00:00:00")
+                .await,
+            Err(AppError::HistoryPagination { page_number: 2, .. })
+        ));
+    }
+}
