@@ -34,7 +34,7 @@ use crate::error::AppError;
 use crate::model::streaming::{StreamingPriceField, get_streaming_price_fields};
 use crate::presentation::price::PriceData;
 use chrono::{DateTime, Utc};
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use lightstreamer_rs::{
     Client as LsClient, ClientConfig, Credentials, FieldSchema, ItemGroup, ServerAddress,
     SessionEvent, Snapshot, Subscription, SubscriptionEvent, SubscriptionMode,
@@ -42,6 +42,7 @@ use lightstreamer_rs::{
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
@@ -70,6 +71,14 @@ pub struct StreamQuote {
 /// Maximum time [`QuoteStreamer::close`] waits for each spawned task to exit
 /// before aborting it and closing the Lightstreamer session.
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum time an unactivated subscription entry may remain pending before
+/// [`QuoteStreamer`] retires and replaces it.
+const DEFAULT_ACTIVATION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum consecutive unactivated subscription recoveries per EPIC within a
+/// single streaming session before surfacing an error to the caller.
+const MAX_UNACTIVATED_RECOVERIES: u32 = 3;
 
 impl StreamQuote {
     /// Builds a [`StreamQuote`] from a complete MERGE `PriceData` snapshot
@@ -166,6 +175,13 @@ struct Entry {
     task: JoinHandle<()>,
     /// When a caller last asked for this instrument.
     last_used: Instant,
+    /// When this subscription entry was created.
+    created_at: Instant,
+    /// Flips to `true` once `SubscriptionEvent::Activated` (`SUBOK`) or an
+    /// update arrives; prevents recovery from retiring a healthy subscription.
+    activated: Arc<AtomicBool>,
+    /// Session `uncertain_epoch` at the time this entry was created.
+    created_uncertain_epoch: u64,
 }
 
 /// The open session, with the task draining its events.
@@ -176,6 +192,9 @@ struct Session {
     events: JoinHandle<()>,
     /// Turns `false` once the session is closed for good.
     alive: watch::Receiver<bool>,
+    /// Incremented whenever `SessionEvent::RequestOutcomeUncertain` is
+    /// observed on this session.
+    uncertain_epoch: Arc<AtomicU64>,
 }
 
 /// Where the streamer is.
@@ -188,10 +207,192 @@ enum State {
     Closed,
 }
 
+struct StreamerState {
+    session: State,
+    entries: HashMap<String, Entry>,
+    /// Consecutive unactivated recovery attempts per EPIC in the current
+    /// session; cleared on activation, session reopen, or close.
+    recovery_attempts: HashMap<String, u32>,
+}
+
+impl StreamerState {
+    /// Checks whether an existing entry for `epic` can be reused or must be
+    /// retired before subscribing afresh.
+    ///
+    /// Returns `Ok(Some(rx))` when the existing entry is healthy (or still
+    /// within its activation grace window), `Ok(None)` when no entry exists or
+    /// a finished / stale unactivated entry has been retired (its task aborted
+    /// and awaited so the underlying subscription stream is dropped before
+    /// replacement), and `Err(AppError::WebSocketError(_))` when consecutive
+    /// unactivated recoveries for `epic` exceed [`MAX_UNACTIVATED_RECOVERIES`].
+    async fn resolve_existing_entry(
+        &mut self,
+        epic: &str,
+        now: Instant,
+        activation_timeout: Duration,
+        current_uncertain_epoch: u64,
+    ) -> Result<Option<watch::Receiver<Option<StreamQuote>>>, AppError> {
+        if self
+            .entries
+            .get(epic)
+            .is_some_and(|entry| entry.task.is_finished())
+        {
+            if let Some(entry) = self.entries.remove(epic) {
+                let _ = entry.task.await;
+            }
+            return Ok(None);
+        }
+
+        if let Some(entry) = self.entries.get_mut(epic) {
+            if entry.activated.load(Ordering::Acquire) {
+                self.recovery_attempts.remove(epic);
+                entry.last_used = now;
+                return Ok(Some(entry.latest.clone()));
+            }
+
+            let elapsed = now.saturating_duration_since(entry.created_at);
+            if elapsed < activation_timeout {
+                entry.last_used = now;
+                return Ok(Some(entry.latest.clone()));
+            }
+
+            // Entry never received `SUBOK` within `activation_timeout`: retire
+            // the old subscription BEFORE replacing it so a delayed `SUBOK`
+            // cannot leave a duplicate live subscription running.
+            let had_uncertain = current_uncertain_epoch > entry.created_uncertain_epoch;
+            if let Some(old_entry) = self.entries.remove(epic) {
+                old_entry.task.abort();
+                let _ = old_entry.task.await;
+            }
+
+            let attempts = self.recovery_attempts.entry(epic.to_string()).or_insert(0);
+            *attempts += 1;
+            let count = *attempts;
+            if count > MAX_UNACTIVATED_RECOVERIES {
+                warn!(
+                    epic,
+                    attempts = count - 1,
+                    had_uncertain,
+                    "quote subscription failed to activate after bounded recovery attempts"
+                );
+                return Err(AppError::WebSocketError(format!(
+                    "quote subscription for {epic} failed to activate after {MAX_UNACTIVATED_RECOVERIES} recovery attempts"
+                )));
+            }
+
+            warn!(
+                epic,
+                attempt = count,
+                max_attempts = MAX_UNACTIVATED_RECOVERIES,
+                had_uncertain,
+                "retiring unactivated quote subscription and re-subscribing"
+            );
+            return Ok(None);
+        }
+
+        if self
+            .recovery_attempts
+            .get(epic)
+            .is_some_and(|&n| n > MAX_UNACTIVATED_RECOVERIES)
+        {
+            return Err(AppError::WebSocketError(format!(
+                "quote subscription for {epic} failed to activate after {MAX_UNACTIVATED_RECOVERIES} recovery attempts"
+            )));
+        }
+
+        Ok(None)
+    }
+}
+
+/// Spawns the background task draining a single `PRICE:` subscription stream.
+fn spawn_subscription_task<S>(
+    name: String,
+    mut updates: S,
+    tx: watch::Sender<Option<StreamQuote>>,
+    activated: Arc<AtomicBool>,
+    mut shutdown: watch::Receiver<bool>,
+) -> JoinHandle<()>
+where
+    S: Stream<Item = SubscriptionEvent> + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        loop {
+            if *shutdown.borrow_and_update() {
+                let _ = tx.send(None);
+                return;
+            }
+            let event = tokio::select! {
+                _ = shutdown.changed() => {
+                    let _ = tx.send(None);
+                    return;
+                }
+                event = updates.next() => event,
+            };
+            let Some(event) = event else {
+                let _ = tx.send(None);
+                return;
+            };
+            match event {
+                SubscriptionEvent::Update(update) => {
+                    activated.store(true, Ordering::Release);
+                    let streaming_update = StreamingUpdate::from(update.as_ref());
+                    match StreamQuote::try_from_streaming_update(&name, &streaming_update) {
+                        Ok(next) => {
+                            if tx.send(Some(next)).is_err() {
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            warn!(
+                                epic = %name,
+                                error = %err,
+                                "ignoring malformed PRICE update; preserving previous quote and age"
+                            );
+                        }
+                    }
+                }
+                // Continuity-loss events: invalidate the cached quote so
+                // callers never read a stale price from a replaced session,
+                // cleared snapshot, deferred bind, or undecodable frame.
+                SubscriptionEvent::Activated { .. } => {
+                    activated.store(true, Ordering::Release);
+                    debug!(epic = %name, "quote subscription activated; awaiting fresh snapshot");
+                    if tx.send(None).is_err() {
+                        return;
+                    }
+                }
+                SubscriptionEvent::SnapshotCleared { .. }
+                | SubscriptionEvent::Deferred { .. }
+                | SubscriptionEvent::Undecodable { .. } => {
+                    warn!(
+                        epic = %name,
+                        event = ?event,
+                        "quote subscription continuity lost; invalidating cached quote"
+                    );
+                    if tx.send(None).is_err() {
+                        return;
+                    }
+                }
+                SubscriptionEvent::Rejected(e) => {
+                    warn!(epic = %name, error = %e, "IG refused the quote subscription");
+                    let _ = tx.send(None);
+                    return;
+                }
+                SubscriptionEvent::Unsubscribed => {
+                    let _ = tx.send(None);
+                    return;
+                }
+                other => debug!(epic = %name, event = ?other, "quote subscription event"),
+            }
+        }
+    })
+}
+
 struct Inner {
     client: Client,
     capacity: NonZeroUsize,
-    state: Mutex<(State, HashMap<String, Entry>)>,
+    activation_timeout: Duration,
+    state: Mutex<StreamerState>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -216,7 +417,12 @@ impl QuoteStreamer {
             inner: Arc::new(Inner {
                 client,
                 capacity,
-                state: Mutex::new((State::Idle, HashMap::new())),
+                activation_timeout: DEFAULT_ACTIVATION_TIMEOUT,
+                state: Mutex::new(StreamerState {
+                    session: State::Idle,
+                    entries: HashMap::new(),
+                    recovery_attempts: HashMap::new(),
+                }),
                 shutdown_tx,
             }),
         }
@@ -225,7 +431,7 @@ impl QuoteStreamer {
     /// The instruments subscribed right now.
     pub async fn epics(&self) -> Vec<String> {
         let state = self.inner.state.lock().await;
-        state.1.keys().cloned().collect()
+        state.entries.keys().cloned().collect()
     }
 
     /// The latest quote of `epic`, subscribing to it if it is not yet.
@@ -260,10 +466,9 @@ impl QuoteStreamer {
         epic: &str,
     ) -> Result<watch::Receiver<Option<StreamQuote>>, AppError> {
         let mut guard = self.inner.state.lock().await;
-        let (state, entries) = &mut *guard;
 
         // A session that ended takes its subscriptions with it.
-        let alive = match state {
+        let alive = match &guard.session {
             State::Open(session) => *session.alive.borrow(),
             State::Idle => false,
             State::Closed => {
@@ -273,43 +478,55 @@ impl QuoteStreamer {
             }
         };
         if !alive {
-            for (_, entry) in entries.drain() {
+            for (_, entry) in guard.entries.drain() {
                 entry.task.abort();
             }
-            if let State::Open(session) = std::mem::replace(state, State::Idle) {
+            guard.recovery_attempts.clear();
+            if let State::Open(session) = std::mem::replace(&mut guard.session, State::Idle) {
                 session.events.abort();
             }
-            *state = State::Open(self.open_session().await?);
+            guard.session = State::Open(self.open_session().await?);
         }
-        let State::Open(session) = state else {
+        let current_uncertain_epoch = match &guard.session {
+            State::Open(session) => session.uncertain_epoch.load(Ordering::Acquire),
+            _ => {
+                return Err(AppError::WebSocketError(
+                    "streaming session not initialized".to_string(),
+                ));
+            }
+        };
+
+        let now = Instant::now();
+        if let Some(rx) = guard
+            .resolve_existing_entry(
+                epic,
+                now,
+                self.inner.activation_timeout,
+                current_uncertain_epoch,
+            )
+            .await?
+        {
+            return Ok(rx);
+        }
+
+        while guard.entries.len() >= self.inner.capacity.get() {
+            let Some(victim) =
+                least_recently_used(guard.entries.iter().map(|(epic, e)| (epic, e.last_used)))
+            else {
+                break;
+            };
+            if let Some(entry) = guard.entries.remove(&victim) {
+                entry.task.abort();
+                let _ = entry.task.await;
+                debug!(epic = %victim, "quote subscription dropped to make room");
+            }
+        }
+
+        let State::Open(session) = &guard.session else {
             return Err(AppError::WebSocketError(
                 "streaming session not initialized".to_string(),
             ));
         };
-
-        // A subscription whose task ended (refused by IG) is tried afresh.
-        if entries
-            .get(epic)
-            .is_some_and(|entry| entry.task.is_finished())
-        {
-            entries.remove(epic);
-        }
-        if let Some(entry) = entries.get_mut(epic) {
-            entry.last_used = Instant::now();
-            return Ok(entry.latest.clone());
-        }
-
-        while entries.len() >= self.inner.capacity.get() {
-            let Some(victim) =
-                least_recently_used(entries.iter().map(|(epic, e)| (epic, e.last_used)))
-            else {
-                break;
-            };
-            if let Some(entry) = entries.remove(&victim) {
-                entry.task.abort();
-                debug!(epic = %victim, "quote subscription dropped to make room");
-            }
-        }
 
         let fields = HashSet::from([
             StreamingPriceField::BidPrice1,
@@ -327,89 +544,35 @@ impl QuoteStreamer {
         )
         .with_data_adapter(adapter)
         .with_snapshot(Snapshot::On);
-        let mut updates = session.client.subscribe(subscription).await?;
+        let updates = session.client.subscribe(subscription).await?;
 
         let (tx, rx) = watch::channel(None::<StreamQuote>);
-        let mut shutdown = self.inner.shutdown_tx.subscribe();
-        let name = epic.to_string();
-        let task = tokio::spawn(async move {
-            loop {
-                if *shutdown.borrow_and_update() {
-                    let _ = tx.send(None);
-                    return;
-                }
-                let event = tokio::select! {
-                    _ = shutdown.changed() => {
-                        let _ = tx.send(None);
-                        return;
-                    }
-                    event = updates.next() => event,
-                };
-                let Some(event) = event else {
-                    let _ = tx.send(None);
-                    return;
-                };
-                match event {
-                    SubscriptionEvent::Update(update) => {
-                        let streaming_update = StreamingUpdate::from(update.as_ref());
-                        match StreamQuote::try_from_streaming_update(&name, &streaming_update) {
-                            Ok(next) => {
-                                if tx.send(Some(next)).is_err() {
-                                    return;
-                                }
-                            }
-                            Err(err) => {
-                                warn!(
-                                    epic = %name,
-                                    error = %err,
-                                    "ignoring malformed PRICE update; preserving previous quote and age"
-                                );
-                            }
-                        }
-                    }
-                    // Continuity-loss events: invalidate the cached quote so
-                    // callers never read a stale price from a replaced session,
-                    // cleared snapshot, deferred bind, or undecodable frame.
-                    SubscriptionEvent::Activated { .. } => {
-                        debug!(epic = %name, "quote subscription activated; awaiting fresh snapshot");
-                        if tx.send(None).is_err() {
-                            return;
-                        }
-                    }
-                    SubscriptionEvent::SnapshotCleared { .. }
-                    | SubscriptionEvent::Deferred { .. }
-                    | SubscriptionEvent::Undecodable { .. } => {
-                        warn!(
-                            epic = %name,
-                            event = ?event,
-                            "quote subscription continuity lost; invalidating cached quote"
-                        );
-                        if tx.send(None).is_err() {
-                            return;
-                        }
-                    }
-                    SubscriptionEvent::Rejected(e) => {
-                        warn!(epic = %name, error = %e, "IG refused the quote subscription");
-                        let _ = tx.send(None);
-                        return;
-                    }
-                    SubscriptionEvent::Unsubscribed => {
-                        let _ = tx.send(None);
-                        return;
-                    }
-                    other => debug!(epic = %name, event = ?other, "quote subscription event"),
-                }
-            }
-        });
-        entries.insert(
+        let activated = Arc::new(AtomicBool::new(false));
+        let shutdown = self.inner.shutdown_tx.subscribe();
+        let task = spawn_subscription_task(
+            epic.to_string(),
+            updates,
+            tx,
+            Arc::clone(&activated),
+            shutdown,
+        );
+        let created_at = Instant::now();
+        guard.entries.insert(
             epic.to_string(),
             Entry {
                 latest: rx.clone(),
                 task,
-                last_used: Instant::now(),
+                last_used: created_at,
+                created_at,
+                activated,
+                created_uncertain_epoch: current_uncertain_epoch,
             },
         );
-        debug!(epic, subscribed = entries.len(), "quote subscription added");
+        debug!(
+            epic,
+            subscribed = guard.entries.len(),
+            "quote subscription added"
+        );
         Ok(rx)
     }
 
@@ -432,6 +595,8 @@ impl QuoteStreamer {
         );
 
         let (alive_tx, alive) = watch::channel(true);
+        let uncertain_epoch = Arc::new(AtomicU64::new(0));
+        let events_uncertain = Arc::clone(&uncertain_epoch);
         let mut shutdown = self.inner.shutdown_tx.subscribe();
         let events = tokio::spawn(async move {
             loop {
@@ -458,6 +623,7 @@ impl QuoteStreamer {
                         warn!(%reason, "a quote streaming control request never left the client");
                     }
                     Some(SessionEvent::RequestOutcomeUncertain { reason }) => {
+                        events_uncertain.fetch_add(1, Ordering::Release);
                         warn!(
                             %reason,
                             "a quote streaming control request outcome is uncertain; subscription state may be stale"
@@ -473,6 +639,7 @@ impl QuoteStreamer {
             account_id: ws_info.account_id.clone(),
             events,
             alive,
+            uncertain_epoch,
         })
     }
 
@@ -492,9 +659,9 @@ impl QuoteStreamer {
         self.inner.shutdown_tx.send_replace(true);
         let (drained_entries, open_session) = {
             let mut guard = self.inner.state.lock().await;
-            let (state, entries) = &mut *guard;
-            let drained: Vec<Entry> = entries.drain().map(|(_, entry)| entry).collect();
-            let session = match std::mem::replace(state, State::Closed) {
+            let drained: Vec<Entry> = guard.entries.drain().map(|(_, entry)| entry).collect();
+            guard.recovery_attempts.clear();
+            let session = match std::mem::replace(&mut guard.session, State::Closed) {
                 State::Open(session) => Some(session),
                 State::Idle | State::Closed => None,
             };
@@ -684,12 +851,16 @@ mod tests {
                 let _ = tx_exited.send(());
             });
             let (_tx, rx) = watch::channel(None::<StreamQuote>);
-            guard.1.insert(
+            let now = Instant::now();
+            guard.entries.insert(
                 "IX.D.FTSE.DAILY.IP".to_string(),
                 Entry {
                     latest: rx,
                     task,
-                    last_used: Instant::now(),
+                    last_used: now,
+                    created_at: now,
+                    activated: Arc::new(AtomicBool::new(false)),
+                    created_uncertain_epoch: 0,
                 },
             );
             handle
@@ -717,5 +888,207 @@ mod tests {
             .await
             .expect_err("quote after close must fail");
         assert!(matches!(err, AppError::WebSocketError(_)));
+    }
+
+    /// Test helper stream that sets `dropped` to `true` when dropped, modelling
+    /// `lightstreamer_rs::SubscriptionStream`'s unsubscribe-on-drop contract.
+    struct DropProbeStream {
+        rx: tokio::sync::mpsc::UnboundedReceiver<SubscriptionEvent>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for DropProbeStream {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl Stream for DropProbeStream {
+        type Item = SubscriptionEvent;
+
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            self.rx.poll_recv(cx)
+        }
+    }
+
+    fn insert_mock_entry(
+        state: &mut StreamerState,
+        epic: &str,
+        created_at: Instant,
+        created_uncertain_epoch: u64,
+        shutdown: watch::Receiver<bool>,
+    ) -> (
+        tokio::sync::mpsc::UnboundedSender<SubscriptionEvent>,
+        Arc<AtomicBool>,
+        Arc<AtomicBool>,
+    ) {
+        let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let stream = DropProbeStream {
+            rx: event_rx,
+            dropped: Arc::clone(&dropped),
+        };
+        let (quote_tx, quote_rx) = watch::channel(None::<StreamQuote>);
+        let activated = Arc::new(AtomicBool::new(false));
+        let task = spawn_subscription_task(
+            epic.to_string(),
+            stream,
+            quote_tx,
+            Arc::clone(&activated),
+            shutdown,
+        );
+        state.entries.insert(
+            epic.to_string(),
+            Entry {
+                latest: quote_rx,
+                task,
+                last_used: created_at,
+                created_at,
+                activated: Arc::clone(&activated),
+                created_uncertain_epoch,
+            },
+        );
+        (event_tx, activated, dropped)
+    }
+
+    /// Regression for #157: when a subscribe control request has an uncertain
+    /// outcome and no `SUBOK` ever arrives, `QuoteStreamer` retires (drops) the
+    /// old subscription stream before replacing it and bounds consecutive
+    /// recoveries per EPIC.
+    #[tokio::test]
+    async fn test_unactivated_entry_after_uncertain_outcome_retires_and_bounds_recovery() {
+        let epic = "IX.D.DAX.DAILY.IP";
+        let timeout = Duration::from_secs(5);
+        let (shutdown_tx, _) = watch::channel(false);
+        let mut state = StreamerState {
+            session: State::Idle,
+            entries: HashMap::new(),
+            recovery_attempts: HashMap::new(),
+        };
+
+        let base = Instant::now();
+        let (_tx0, _act0, dropped0) =
+            insert_mock_entry(&mut state, epic, base, 0, shutdown_tx.subscribe());
+
+        // Within the activation grace window, the pending entry is reused so a
+        // delayed SUBOK still has time to arrive.
+        let reused = state
+            .resolve_existing_entry(epic, base + Duration::from_secs(1), timeout, 1)
+            .await
+            .expect("within grace window succeeds");
+        assert!(reused.is_some(), "entry must be reused within grace window");
+        assert!(!dropped0.load(Ordering::SeqCst));
+
+        // After `activation_timeout` with no activation (and uncertain epoch
+        // advanced), the old stream must be dropped before replacement.
+        let replaced = state
+            .resolve_existing_entry(epic, base + timeout, timeout, 1)
+            .await
+            .expect("first bounded recovery succeeds");
+        assert!(replaced.is_none(), "stale entry must be retired");
+        assert!(
+            dropped0.load(Ordering::SeqCst),
+            "old subscription stream must be dropped (unsubscribed) before replacement"
+        );
+        assert_eq!(state.recovery_attempts.get(epic), Some(&1));
+
+        // Exhaust the remaining bounded recovery attempts.
+        for attempt in 2..=MAX_UNACTIVATED_RECOVERIES {
+            let t = base + timeout * attempt;
+            let (_tx, _act, dropped) =
+                insert_mock_entry(&mut state, epic, t, 1, shutdown_tx.subscribe());
+            let res = state
+                .resolve_existing_entry(epic, t + timeout, timeout, 2)
+                .await
+                .expect("recovery within cap succeeds");
+            assert!(res.is_none());
+            assert!(dropped.load(Ordering::SeqCst));
+            assert_eq!(state.recovery_attempts.get(epic), Some(&attempt));
+        }
+
+        // One more unactivated failure exceeds MAX_UNACTIVATED_RECOVERIES and
+        // surfaces an error, and subsequent calls remain bounded without
+        // creating new subscriptions.
+        let t_final = base + timeout * (MAX_UNACTIVATED_RECOVERIES + 1);
+        let (_tx_last, _act_last, dropped_last) =
+            insert_mock_entry(&mut state, epic, t_final, 2, shutdown_tx.subscribe());
+        let err = state
+            .resolve_existing_entry(epic, t_final + timeout, timeout, 3)
+            .await
+            .expect_err("exceeding recovery cap must return an error");
+        assert!(matches!(err, AppError::WebSocketError(_)));
+        assert!(
+            dropped_last.load(Ordering::SeqCst),
+            "retired entry stream must be dropped even when recovery cap is exceeded"
+        );
+
+        let err_again = state
+            .resolve_existing_entry(epic, t_final + timeout * 2, timeout, 3)
+            .await
+            .expect_err("subsequent calls after cap exhaustion must stay bounded");
+        assert!(matches!(err_again, AppError::WebSocketError(_)));
+    }
+
+    /// Regression for #157: when a delayed `SUBOK` (`SubscriptionEvent::Activated`)
+    /// arrives after `RequestOutcomeUncertain`, the entry is marked activated
+    /// so recovery never retires or duplicates a healthy subscription.
+    #[tokio::test]
+    async fn test_delayed_subok_prevents_recovery_and_avoids_duplication() {
+        let epic = "IX.D.FTSE.DAILY.IP";
+        let timeout = Duration::from_secs(5);
+        let (shutdown_tx, _) = watch::channel(false);
+        let mut state = StreamerState {
+            session: State::Idle,
+            entries: HashMap::new(),
+            recovery_attempts: HashMap::from([(epic.to_string(), 2)]),
+        };
+
+        let base = Instant::now();
+        let (event_tx, activated, dropped) =
+            insert_mock_entry(&mut state, epic, base, 0, shutdown_tx.subscribe());
+
+        // Deliver a delayed SUBOK after an uncertain outcome.
+        event_tx
+            .send(SubscriptionEvent::Activated {
+                item_count: 1,
+                field_count: 4,
+                command_fields: None,
+            })
+            .expect("send delayed Activated");
+
+        // Wait until the subscription task processes Activated.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !activated.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("subscription task must observe delayed SUBOK");
+
+        // Even well past `activation_timeout` with an advanced uncertain epoch,
+        // the healthy subscription must be kept (never retired or duplicated)
+        // and its prior recovery counter cleared.
+        let kept = state
+            .resolve_existing_entry(epic, base + timeout * 3, timeout, 5)
+            .await
+            .expect("activated entry stays healthy");
+        assert!(kept.is_some(), "healthy activated entry must be reused");
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "healthy subscription must not be retired or duplicated"
+        );
+        assert!(
+            !state.recovery_attempts.contains_key(epic),
+            "activation must reset consecutive recovery attempts"
+        );
+
+        // Clean up task.
+        shutdown_tx.send_replace(true);
+        if let Some(entry) = state.entries.remove(epic) {
+            let _ = entry.task.await;
+        }
     }
 }
