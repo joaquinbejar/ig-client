@@ -14,10 +14,10 @@ use crate::error::AppError;
 use crate::model::streaming::StreamingMarketField;
 use crate::presentation::price::PriceData;
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-use tokio::sync::{Notify, RwLock, mpsc};
+use tokio::sync::{Mutex, Notify, RwLock, mpsc, watch};
 use tracing::{debug, info, warn};
 
 /// How long [`DynamicMarketStreamer::reconnect`] waits for the previous
@@ -27,6 +27,37 @@ use tracing::{debug, info, warn};
 /// takes: the normal path completes as soon as the old connection task signals,
 /// and exceeding this only produces a warning.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+type StartingCancelSlot = Arc<StdMutex<Option<(u64, Arc<Notify>)>>>;
+
+/// Outcome reported by the background streaming task once it has finished
+/// closing its Lightstreamer session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ShutdownOutcome {
+    /// Transport closed cleanly.
+    Clean,
+    /// Transport returned an error during `disconnect()`.
+    Failed(String),
+}
+
+/// Drop guard that releases an in-flight startup reservation only if the slot
+/// still holds the same generation.
+struct StartingReservation {
+    slot: StartingCancelSlot,
+    generation: u64,
+}
+
+impl Drop for StartingReservation {
+    fn drop(&mut self) {
+        let mut guard = match self.slot.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if guard.as_ref().is_some_and(|(g, _)| *g == self.generation) {
+            *guard = None;
+        }
+    }
+}
 
 /// Dynamic market streamer with thread-safe subscription management.
 ///
@@ -88,15 +119,23 @@ pub struct DynamicMarketStreamer {
     is_connected: Arc<RwLock<bool>>,
     /// Shutdown signal for current connection
     shutdown_signal: Arc<RwLock<Option<Arc<Notify>>>>,
-    /// Completion handshake for the current connection task: notified once the
-    /// task has closed its Lightstreamer session and is about to exit. This is
-    /// what lets [`reconnect`](Self::reconnect) wait for the old connection
-    /// instead of sleeping for a guessed interval.
-    stopped_signal: Arc<RwLock<Option<Arc<Notify>>>>,
-    /// Monotonic connection generation. Bumped on every `start_internal`; a
-    /// connection task only clears `is_connected` on exit if its captured
-    /// generation is still current, so a superseded task tearing down its old
-    /// connection cannot clobber the state of the newer one that replaced it.
+    /// Completion handshake for the current connection task: flips to `Some`
+    /// once the task has closed its Lightstreamer session and is about to exit,
+    /// carrying whether the transport close succeeded. Using a `watch` channel
+    /// allows waiting on a clone so cancelling a `disconnect()` future never
+    /// loses the ability to confirm teardown.
+    stopped_signal: Arc<RwLock<Option<watch::Receiver<Option<ShutdownOutcome>>>>>,
+    /// Serializes state transitions (`start`, `reconnect`, `disconnect`) across
+    /// all clones without being held across network login/subscription I/O.
+    lifecycle_lock: Arc<Mutex<()>>,
+    /// Cancellation notifier for an in-flight startup sequence, tagged with its
+    /// owning generation. Stored in a synchronous `std::sync::Mutex` so a
+    /// `Drop` guard can always release the reservation when a startup future is
+    /// cancelled/dropped mid-await.
+    starting_cancel: StartingCancelSlot,
+    /// Monotonic connection generation. Bumped on every startup and shutdown;
+    /// a connection task or forwarder only updates state / emits ticks while
+    /// its captured generation is still current.
     generation: Arc<AtomicU64>,
 }
 
@@ -136,6 +175,8 @@ impl DynamicMarketStreamer {
             is_connected: Arc::new(RwLock::new(false)),
             shutdown_signal: Arc::new(RwLock::new(None)),
             stopped_signal: Arc::new(RwLock::new(None)),
+            lifecycle_lock: Arc::new(Mutex::new(())),
+            starting_cancel: Arc::new(StdMutex::new(None)),
             generation: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -244,16 +285,17 @@ impl DynamicMarketStreamer {
         info!("Cleared {} EPICs from subscription list", count);
         drop(epics); // Release lock before touching connection state
 
-        // If connected, shut the live connection down so data flow actually
-        // stops. `reconnect` signals the current connection; `start_internal`
-        // no-ops on the now-empty EPIC set, so nothing reconnects.
-        let is_connected = *self.is_connected.read().await;
-        if is_connected {
+        // If connected or starting, shut the live connection (or in-flight
+        // startup) down so data flow actually stops. `reconnect` handles
+        // `is_connected` under `lifecycle_lock` so it cannot race with a newer
+        // `start()` from another clone.
+        let is_starting = match self.starting_cancel.lock() {
+            Ok(g) => g.is_some(),
+            Err(p) => p.into_inner().is_some(),
+        };
+        let active = *self.is_connected.read().await || is_starting;
+        if active {
             self.reconnect().await?;
-            // No new connection is started for an empty EPIC set, so make the
-            // stopped state explicit and immediate instead of waiting for the
-            // connection task to flip it asynchronously.
-            *self.is_connected.write().await = false;
         }
 
         Ok(())
@@ -302,6 +344,84 @@ impl DynamicMarketStreamer {
             .ok_or_else(|| AppError::InvalidInput("Receiver already taken".to_string()))
     }
 
+    /// Signals the active connection (or in-flight startup) to shut down and
+    /// waits up to [`SHUTDOWN_GRACE`] for its teardown handshake.
+    ///
+    /// Invalidates `generation` before signalling so any surviving forwarder
+    /// or superseded startup cannot publish ticks or clobber state. Caller
+    /// MUST hold `self.lifecycle_lock`.
+    ///
+    /// Returns `(stopped_generation, close_error)` where `close_error` is
+    /// `Some(msg)` if the previous task finished but reported a transport close
+    /// error. Callers that are tearing down for a reconnect can log and
+    /// continue, while public `disconnect()` surfaces it as an error.
+    ///
+    /// # Errors
+    /// Returns [`AppError::WebSocketError`] if the active connection task drops
+    /// its completion sender without confirming teardown or fails to confirm
+    /// shutdown within [`SHUTDOWN_GRACE`].
+    async fn stop_active_locked(&self) -> Result<(u64, Option<String>), AppError> {
+        // Invalidate the current generation first so any surviving forwarder
+        // stops emitting ticks and any in-flight startup discards its session.
+        let stopped_generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+
+        let cancel = {
+            let mut guard = match self.starting_cancel.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.take().map(|(_, notify)| notify)
+        };
+        if let Some(cancel) = cancel {
+            cancel.notify_one();
+        }
+
+        let stopped = {
+            let mut shutdown_lock = self.shutdown_signal.write().await;
+            if let Some(signal) = shutdown_lock.take() {
+                signal.notify_one();
+            }
+            self.stopped_signal.read().await.clone()
+        };
+
+        *self.is_connected.write().await = false;
+
+        let mut close_error = None;
+        if let Some(mut stopped) = stopped {
+            let wait_result =
+                tokio::time::timeout(SHUTDOWN_GRACE, stopped.wait_for(|done| done.is_some()))
+                    .await
+                    .map(|inner| inner.map(|outcome_ref| outcome_ref.clone()));
+            match wait_result {
+                Ok(Ok(outcome)) => {
+                    *self.stopped_signal.write().await = None;
+                    if let Some(ShutdownOutcome::Failed(msg)) = outcome {
+                        close_error = Some(msg);
+                    }
+                }
+                Ok(Err(_)) => {
+                    *self.stopped_signal.write().await = None;
+                    warn!("previous streaming connection task exited without confirming shutdown");
+                    return Err(AppError::WebSocketError(
+                        "previous streaming connection exited without confirming shutdown"
+                            .to_string(),
+                    ));
+                }
+                Err(_) => {
+                    warn!(
+                        grace_ms = SHUTDOWN_GRACE.as_millis(),
+                        "previous streaming connection did not confirm shutdown in time"
+                    );
+                    return Err(AppError::WebSocketError(format!(
+                        "previous streaming connection did not confirm shutdown within {}ms",
+                        SHUTDOWN_GRACE.as_millis()
+                    )));
+                }
+            }
+        }
+        Ok((stopped_generation, close_error))
+    }
+
     /// Reconnects the streamer with the current list of EPICs.
     ///
     /// This method disconnects the current client and creates a new one with
@@ -315,148 +435,264 @@ impl DynamicMarketStreamer {
     async fn reconnect(&self) -> Result<(), AppError> {
         info!("Reconnecting with updated EPIC list...");
 
-        // Signal shutdown to the current connection and take its completion
-        // handshake. Both guards are scoped: nothing is held across the await.
-        let stopped = {
-            let shutdown_lock = self.shutdown_signal.read().await;
-            if let Some(signal) = shutdown_lock.as_ref() {
-                signal.notify_one();
-            }
-            let stopped_lock = self.stopped_signal.read().await;
-            stopped_lock.as_ref().map(Arc::clone)
+        let (stopped_generation, close_error) = {
+            let _lifecycle = self.lifecycle_lock.lock().await;
+            self.stop_active_locked().await?
         };
-
-        if let Some(stopped) = stopped
-            && tokio::time::timeout(SHUTDOWN_GRACE, stopped.notified())
-                .await
-                .is_err()
-        {
+        if let Some(msg) = close_error {
             warn!(
-                grace_ms = SHUTDOWN_GRACE.as_millis(),
-                "previous streaming connection did not confirm shutdown in time; continuing"
+                error = %msg,
+                "previous streaming connection reported close error; continuing reconnect"
             );
         }
 
-        // Start new connection
-        let epics = self.get_epics().await;
-        if !epics.is_empty() {
-            self.start_internal().await?;
-        }
-
-        Ok(())
+        // Start new connection if EPICs remain, passing `stopped_generation` so
+        // if another clone calls `disconnect()` in the gap after releasing
+        // `lifecycle_lock`, `start_internal` sees the generation mismatch and
+        // gives up instead of reopening the stream.
+        self.start_internal(Some(stopped_generation)).await
     }
 
-    /// Internal method to start connection.
-    async fn start_internal(&self) -> Result<(), AppError> {
-        let epics = self.get_epics().await;
-
-        if epics.is_empty() {
-            warn!("No EPICs to subscribe to");
-            return Ok(());
-        }
-
-        info!("Starting connection with {} EPICs", epics.len());
-
-        // Claim a new connection generation. The task spawned below owns this
-        // number; a later `start_internal` bumps it, marking any earlier task as
-        // superseded so it will not clobber `is_connected` on teardown.
-        let my_generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-
-        // Create new client
-        let mut new_client = StreamerClient::new().await?;
-
-        // Subscribe to all EPICs
-        let fields = self.fields.clone();
-        let mut receiver = new_client.market_subscribe(epics.clone(), fields).await?;
-
-        // Forward updates to the main channel. The task ends on its own when
-        // the connection closes (which closes `receiver`) or when the consumer
-        // drops the shared receiver, so it needs no separate shutdown path.
-        let forwarder = {
-            let price_tx = self.price_tx.read().await;
-            price_tx.as_ref().map(|tx| {
-                let tx = tx.clone();
-                tokio::spawn(async move {
-                    while let Some(price_data) = receiver.recv().await {
-                        if tx.send(price_data).is_err() {
-                            warn!("Failed to send price update: receiver dropped");
-                            break;
-                        }
-                    }
-                    debug!("Subscription forwarding task ended");
-                })
-            })
-        };
-
-        // Create new shutdown signal and its completion handshake
-        let signal = Arc::new(Notify::new());
-        let stopped = Arc::new(Notify::new());
-        *self.shutdown_signal.write().await = Some(Arc::clone(&signal));
-        *self.stopped_signal.write().await = Some(Arc::clone(&stopped));
-
-        // Mark as connected
-        *self.is_connected.write().await = true;
-
-        // Spawn connection task in background
-        let is_connected = Arc::clone(&self.is_connected);
-        let generation = Arc::clone(&self.generation);
-
-        // Move the freshly-built client (and its matching shutdown signal) INTO
-        // the task by value. Handing off through the shared `self.client` slot
-        // would race: a second `start_internal` could overwrite the slot before
-        // this task takes it, so the task would connect the wrong client while
-        // parked on this task's (now-stale) signal. Owning the client here binds
-        // each task to exactly the client and signal it was created with, and
-        // the connection still runs without holding any lock.
-        tokio::spawn(async move {
-            let mut c = new_client;
-            let result = {
-                let r = c.connect(Some(signal)).await;
-                // The connection has ended (shutdown signal or error): close the
-                // Lightstreamer session and drain its converter tasks, then drop
-                // the owned client so it is never left half-open.
-                if let Err(e) = c.disconnect().await {
-                    tracing::error!("Error closing streamer session: {}", e);
+    /// Internal method to start a connection without holding `lifecycle_lock`
+    /// across network I/O.
+    ///
+    /// Reserves a cancellable starting state under `lifecycle_lock`, performs
+    /// login and subscription outside the lock while observing cancellation,
+    /// and reconciles any EPIC mutations that arrived during setup before
+    /// publishing the live session.
+    async fn start_internal(&self, mut expected_generation: Option<u64>) -> Result<(), AppError> {
+        loop {
+            let (epics, my_generation, cancel, _reservation) = {
+                let _lifecycle = self.lifecycle_lock.lock().await;
+                if let Some(expected) = expected_generation
+                    && self.generation.load(Ordering::SeqCst) != expected
+                {
+                    debug!("startup superseded before starting; aborting reconnect");
+                    return Ok(());
                 }
-                r
+                let already_starting = match self.starting_cancel.lock() {
+                    Ok(g) => g.is_some(),
+                    Err(p) => p.into_inner().is_some(),
+                };
+                if *self.is_connected.read().await || already_starting {
+                    debug!(
+                        "DynamicMarketStreamer is already connected or starting; ignoring duplicate start"
+                    );
+                    return Ok(());
+                }
+
+                // If a previous disconnect was cancelled or timed out while
+                // teardown was still running, wait for the old session to
+                // finish before starting a new one so `stopped_signal` cannot
+                // be overwritten while the old task is still closing. When a
+                // prior session already ended on its own, its outcome is
+                // already `Some(_)` and we simply clear the stale receiver.
+                let pending_stopped = self.stopped_signal.read().await.clone();
+                if let Some(mut stopped) = pending_stopped {
+                    let still_pending = stopped.borrow().is_none();
+                    if still_pending {
+                        let wait_result = tokio::time::timeout(
+                            SHUTDOWN_GRACE,
+                            stopped.wait_for(|done| done.is_some()),
+                        )
+                        .await
+                        .map(|inner| inner.map(|_| ()));
+                        match wait_result {
+                            Ok(Ok(())) | Ok(Err(_)) => {
+                                *self.stopped_signal.write().await = None;
+                            }
+                            Err(_) => {
+                                warn!(
+                                    grace_ms = SHUTDOWN_GRACE.as_millis(),
+                                    "previous streaming connection still shutting down; refusing start"
+                                );
+                                return Err(AppError::WebSocketError(format!(
+                                    "previous streaming connection did not confirm shutdown within {}ms",
+                                    SHUTDOWN_GRACE.as_millis()
+                                )));
+                            }
+                        }
+                    } else {
+                        *self.stopped_signal.write().await = None;
+                    }
+                }
+
+                let epics = self.get_epics().await;
+                if epics.is_empty() {
+                    warn!("No EPICs to subscribe to");
+                    return Ok(());
+                }
+
+                let my_generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+                expected_generation = Some(my_generation);
+                let cancel = Arc::new(Notify::new());
+                {
+                    let mut guard = match self.starting_cancel.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    *guard = Some((my_generation, Arc::clone(&cancel)));
+                }
+                let reservation = StartingReservation {
+                    slot: Arc::clone(&self.starting_cancel),
+                    generation: my_generation,
+                };
+                (epics, my_generation, cancel, reservation)
             };
 
-            // Mark as disconnected only if we are still the current generation.
-            // A newer `start_internal` (from reconnect on add/remove/clear) may
-            // have already brought up a fresh connection while this superseded
-            // task was still tearing its old one down; clobbering the flag here
-            // would leave the streamer reporting disconnected while live.
-            if generation.load(Ordering::SeqCst) == my_generation {
-                *is_connected.write().await = false;
+            info!("Starting connection with {} EPICs", epics.len());
+            let subscribed_set: HashSet<String> = epics.iter().cloned().collect();
+            let fields = self.fields.clone();
+
+            let setup_result: Result<
+                Option<(StreamerClient, mpsc::UnboundedReceiver<PriceData>)>,
+                AppError,
+            > = tokio::select! {
+                () = cancel.notified() => {
+                    debug!("in-flight startup cancelled by disconnect/reconnect");
+                    Ok(None)
+                }
+                res = async {
+                    let mut new_client = StreamerClient::new().await?;
+                    let receiver = new_client.market_subscribe(epics, fields).await?;
+                    Ok::<_, AppError>((new_client, receiver))
+                } => res.map(Some),
+            };
+
+            let (new_client, receiver) = match setup_result {
+                Ok(Some(pair)) => pair,
+                Ok(None) => return Ok(()),
+                Err(e) => return Err(e),
+            };
+
+            // Re-acquire lifecycle_lock ONLY to decide publish vs discard vs
+            // retry. Never await `new_client.disconnect()` while holding
+            // `lifecycle_lock` so a stalled teardown cannot block other calls.
+            enum PublishDecision {
+                Published,
+                Discard(StreamerClient, mpsc::UnboundedReceiver<PriceData>),
+                Retry(StreamerClient, mpsc::UnboundedReceiver<PriceData>),
             }
 
-            match result {
-                Ok(()) => info!("Connection task completed successfully"),
-                Err(e) => tracing::error!("Connection task failed: {:?}", e),
+            let decision = {
+                let _lifecycle = self.lifecycle_lock.lock().await;
+                drop(_reservation);
+
+                if self.generation.load(Ordering::SeqCst) != my_generation {
+                    debug!("startup superseded before publish; discarding session");
+                    PublishDecision::Discard(new_client, receiver)
+                } else {
+                    // Hold `epics` read guard while acquiring the remaining
+                    // state guards so no concurrent `add`/`remove`/`clear` can
+                    // slip in and no `.await` occurs after setting
+                    // `is_connected = true`.
+                    let current_epics = self.epics.read().await;
+                    if current_epics.is_empty() {
+                        debug!("EPIC set emptied during startup; discarding session");
+                        PublishDecision::Discard(new_client, receiver)
+                    } else if *current_epics != subscribed_set {
+                        debug!("EPIC set changed during startup; reconciling with updated list");
+                        PublishDecision::Retry(new_client, receiver)
+                    } else {
+                        let mut is_connected_guard = self.is_connected.write().await;
+                        let price_tx_guard = self.price_tx.read().await;
+                        let mut shutdown_guard = self.shutdown_signal.write().await;
+                        let mut stopped_guard = self.stopped_signal.write().await;
+
+                        // No `.await` points remain before publication finishes.
+                        *is_connected_guard = true;
+
+                        let mut receiver = receiver;
+                        // Forward updates to the main channel. Guarded by
+                        // generation so a superseded forwarder can never emit
+                        // duplicate ticks.
+                        let gen_ref = Arc::clone(&self.generation);
+                        let forwarder = price_tx_guard.as_ref().map(|tx| {
+                            let tx = tx.clone();
+                            tokio::spawn(async move {
+                                while let Some(price_data) = receiver.recv().await {
+                                    if gen_ref.load(Ordering::SeqCst) != my_generation {
+                                        break;
+                                    }
+                                    if tx.send(price_data).is_err() {
+                                        warn!("Failed to send price update: receiver dropped");
+                                        break;
+                                    }
+                                }
+                                debug!("Subscription forwarding task ended");
+                            })
+                        });
+
+                        // Create new shutdown signal and its completion handshake
+                        let signal = Arc::new(Notify::new());
+                        let (stopped_tx, stopped_rx) = tokio::sync::watch::channel(None);
+                        *shutdown_guard = Some(Arc::clone(&signal));
+                        *stopped_guard = Some(stopped_rx);
+
+                        // Spawn connection task in background
+                        let is_connected = Arc::clone(&self.is_connected);
+                        let generation = Arc::clone(&self.generation);
+
+                        tokio::spawn(async move {
+                            let mut c = new_client;
+                            let (result, close_outcome) = {
+                                let r = c.connect(Some(signal)).await;
+                                let close_outcome = match c.disconnect().await {
+                                    Ok(()) => ShutdownOutcome::Clean,
+                                    Err(e) => {
+                                        tracing::error!("Error closing streamer session: {}", e);
+                                        ShutdownOutcome::Failed(e.to_string())
+                                    }
+                                };
+                                (r, close_outcome)
+                            };
+
+                            if generation.load(Ordering::SeqCst) == my_generation {
+                                *is_connected.write().await = false;
+                            }
+
+                            match result {
+                                Ok(()) => info!("Connection task completed successfully"),
+                                Err(e) => tracing::error!("Connection task failed: {:?}", e),
+                            }
+
+                            if let Some(forwarder) = forwarder
+                                && let Err(e) = forwarder.await
+                            {
+                                warn!(error = %e, "price forwarding task did not exit cleanly");
+                            }
+
+                            let _ = stopped_tx.send(Some(close_outcome));
+                        });
+
+                        info!("Connection task started in background");
+                        PublishDecision::Published
+                    }
+                }
+            };
+
+            // Disconnect discarded/retried clients *outside* `lifecycle_lock`.
+            match decision {
+                PublishDecision::Published => return Ok(()),
+                PublishDecision::Discard(mut client, rx) => {
+                    drop(rx);
+                    let _ = client.disconnect().await;
+                    return Ok(());
+                }
+                PublishDecision::Retry(mut client, rx) => {
+                    drop(rx);
+                    let _ = client.disconnect().await;
+                }
             }
-
-            // The forwarder's upstream channel is closed by the teardown above,
-            // so it is already finishing; awaiting it keeps the handshake
-            // honest, i.e. nothing from this connection is still in flight when
-            // `reconnect` proceeds.
-            if let Some(forwarder) = forwarder
-                && let Err(e) = forwarder.await
-            {
-                warn!(error = %e, "price forwarding task did not exit cleanly");
-            }
-
-            // Tell a waiting `reconnect` that this connection is fully closed.
-            stopped.notify_one();
-        });
-
-        info!("Connection task started in background");
-        Ok(())
+        }
     }
 
     /// Starts the connection to the Lightstreamer server and subscribes to all initial EPICs.
     ///
-    /// This method subscribes to all EPICs in the subscription list and then spawns a background
-    /// task to maintain the connection. This allows dynamic subscription management while connected.
+    /// This method is idempotent when a connection is already active or
+    /// starting: repeated or concurrent calls across clones return `Ok(())`
+    /// without spawning a duplicate session. Call [`disconnect`](Self::disconnect)
+    /// first to force a fresh session.
     ///
     /// # Returns
     ///
@@ -472,7 +708,7 @@ impl DynamicMarketStreamer {
     /// tokio::signal::ctrl_c().await?;
     /// ```
     pub async fn start(&mut self) -> Result<(), AppError> {
-        self.start_internal().await
+        self.start_internal(None).await
     }
 
     /// Connects to the Lightstreamer server and blocks until shutdown.
@@ -527,19 +763,13 @@ impl DynamicMarketStreamer {
     /// streamer.disconnect().await?;
     /// ```
     pub async fn disconnect(&mut self) -> Result<(), AppError> {
-        // Signal shutdown to the current connection task. The task owns its
-        // `StreamerClient` by value, so once its `connect` returns (woken by this
-        // signal's stored permit even if it has not started awaiting yet) it
-        // closes the Lightstreamer session itself. The guard is scoped so it is
-        // never held across an `.await`.
-        {
-            let shutdown_lock = self.shutdown_signal.read().await;
-            if let Some(signal) = shutdown_lock.as_ref() {
-                signal.notify_one();
-            }
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let (_, close_error) = self.stop_active_locked().await?;
+        if let Some(msg) = close_error {
+            return Err(AppError::WebSocketError(format!(
+                "previous streaming connection failed to close cleanly: {msg}"
+            )));
         }
-
-        *self.is_connected.write().await = false;
         info!("Disconnected from Lightstreamer server");
         Ok(())
     }
@@ -555,6 +785,8 @@ impl Clone for DynamicMarketStreamer {
             is_connected: Arc::clone(&self.is_connected),
             shutdown_signal: Arc::clone(&self.shutdown_signal),
             stopped_signal: Arc::clone(&self.stopped_signal),
+            lifecycle_lock: Arc::clone(&self.lifecycle_lock),
+            starting_cancel: Arc::clone(&self.starting_cancel),
             generation: Arc::clone(&self.generation),
         }
     }
@@ -562,7 +794,9 @@ impl Clone for DynamicMarketStreamer {
 
 #[cfg(test)]
 mod tests {
-    use super::DynamicMarketStreamer;
+    use super::{
+        DynamicMarketStreamer, ShutdownOutcome, StartingCancelSlot, StartingReservation, StdMutex,
+    };
     use std::collections::HashSet;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
@@ -834,5 +1068,303 @@ mod tests {
             !*streamer.is_connected.read().await,
             "the current generation's teardown must clear is_connected"
         );
+    }
+
+    /// Regression for #135: calling `start()` when already connected is a
+    /// no-op (idempotent) across clones, and `disconnect()` waits for the
+    /// `watch`-based teardown handshake cleanly.
+    #[tokio::test]
+    async fn test_start_is_idempotent_when_connected_and_disconnect_awaits_handshake() {
+        let mut streamer = DynamicMarketStreamer::new(HashSet::new());
+        streamer.epics.write().await.insert(TEST_EPIC.to_string());
+        *streamer.is_connected.write().await = true;
+        let gen_before = streamer.generation.fetch_add(1, Ordering::SeqCst) + 1;
+
+        let signal = Arc::new(Notify::new());
+        let (stopped_tx, stopped_rx) = tokio::sync::watch::channel(None);
+        *streamer.shutdown_signal.write().await = Some(Arc::clone(&signal));
+        *streamer.stopped_signal.write().await = Some(stopped_rx);
+
+        // Calling start() again while connected must be a no-op without bumping
+        // generation or overwriting shutdown handles.
+        let mut clone = streamer.clone();
+        streamer.start().await.expect("duplicate start is ok");
+        clone.start().await.expect("clone duplicate start is ok");
+        assert_eq!(streamer.generation.load(Ordering::SeqCst), gen_before);
+
+        // Spawn a mock connection task that completes its watch handshake when
+        // signalled.
+        let conn_task = tokio::spawn(async move {
+            signal.notified().await;
+            let _ = stopped_tx.send(Some(ShutdownOutcome::Clean));
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), streamer.disconnect())
+            .await
+            .expect("disconnect completes within timeout")
+            .expect("disconnect succeeds");
+        assert!(!*streamer.is_connected.read().await);
+        conn_task.await.expect("mock connection task exited");
+    }
+
+    /// Regression for #135: a dropped completion sender returns a typed
+    /// shutdown error and invalidates `generation` so a surviving forwarder
+    /// cannot publish further ticks.
+    #[tokio::test]
+    async fn test_disconnect_surfaces_dropped_teardown_sender_and_invalidates_generation() {
+        let mut streamer = DynamicMarketStreamer::new(HashSet::new());
+        *streamer.is_connected.write().await = true;
+        let gen_before = streamer.generation.fetch_add(1, Ordering::SeqCst) + 1;
+
+        let signal = Arc::new(Notify::new());
+        let (stopped_tx, stopped_rx) = tokio::sync::watch::channel(None);
+        *streamer.shutdown_signal.write().await = Some(Arc::clone(&signal));
+        *streamer.stopped_signal.write().await = Some(stopped_rx);
+
+        // Drop `stopped_tx` without sending `Some(...)` once shutdown is signalled.
+        let conn_task = tokio::spawn(async move {
+            signal.notified().await;
+            drop(stopped_tx);
+        });
+
+        let err = streamer
+            .disconnect()
+            .await
+            .expect_err("dropped teardown sender must return a typed shutdown error");
+        assert!(matches!(err, crate::error::AppError::WebSocketError(_)));
+        assert_ne!(
+            streamer.generation.load(Ordering::SeqCst),
+            gen_before,
+            "generation must be invalidated so surviving forwarders stop publishing"
+        );
+        assert!(!*streamer.is_connected.read().await);
+        conn_task.await.expect("mock connection task exited");
+    }
+
+    /// Regression for #135: `disconnect()` cancels an in-flight startup
+    /// immediately without waiting for network login to finish.
+    #[tokio::test]
+    async fn test_disconnect_cancels_in_flight_startup_immediately() {
+        let mut streamer = DynamicMarketStreamer::new(HashSet::new());
+        let cancel = Arc::new(Notify::new());
+        let gen_before = streamer.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        *streamer.starting_cancel.lock().expect("lock") = Some((gen_before, Arc::clone(&cancel)));
+
+        let waiter = tokio::spawn(async move { cancel.notified().await });
+
+        tokio::time::timeout(Duration::from_secs(1), streamer.disconnect())
+            .await
+            .expect("disconnect must not block on an in-flight startup")
+            .expect("disconnect succeeds");
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("in-flight startup must receive cancellation immediately")
+            .expect("waiter joined");
+        assert_ne!(streamer.generation.load(Ordering::SeqCst), gen_before);
+    }
+
+    /// Regression for #135: if another clone calls `disconnect()` between
+    /// `stop_active_locked()` and `start_internal(Some(stopped_gen))`, the
+    /// generation mismatch causes `start_internal` to abort cleanly without
+    /// opening a new session.
+    #[tokio::test]
+    async fn test_start_internal_aborts_when_disconnect_advances_generation() {
+        let streamer = DynamicMarketStreamer::new(HashSet::new());
+        streamer.epics.write().await.insert(TEST_EPIC.to_string());
+
+        let (stopped_gen, _) = {
+            let _lifecycle = streamer.lifecycle_lock.lock().await;
+            streamer
+                .stop_active_locked()
+                .await
+                .expect("stop_active_locked succeeds")
+        };
+
+        // Another clone calls disconnect() in the gap before start_internal().
+        let mut clone = streamer.clone();
+        clone.disconnect().await.expect("clone disconnect succeeds");
+
+        // start_internal with the stale expected generation must abort cleanly
+        // (no network I/O) and leave both `is_connected` and `starting_cancel`
+        // cleared.
+        streamer
+            .start_internal(Some(stopped_gen))
+            .await
+            .expect("stale start_internal aborts cleanly");
+        assert!(!*streamer.is_connected.read().await);
+        assert!(streamer.starting_cancel.lock().expect("lock").is_none());
+    }
+
+    /// Regression for #135: dropping a `StartingReservation` clears the slot
+    /// when it still holds the matching generation and leaves a newer
+    /// generation untouched.
+    #[test]
+    fn test_starting_reservation_drop_clears_matching_generation_only() {
+        let slot: StartingCancelSlot = Arc::new(StdMutex::new(None));
+
+        // Matching generation is cleared on drop.
+        *slot.lock().expect("lock") = Some((1, Arc::new(Notify::new())));
+        let reservation = StartingReservation {
+            slot: Arc::clone(&slot),
+            generation: 1,
+        };
+        drop(reservation);
+        assert!(
+            slot.lock().expect("lock").is_none(),
+            "dropping a matching StartingReservation must clear the slot"
+        );
+
+        // Newer generation in the slot stays intact when an older guard drops.
+        *slot.lock().expect("lock") = Some((2, Arc::new(Notify::new())));
+        let stale_reservation = StartingReservation {
+            slot: Arc::clone(&slot),
+            generation: 1,
+        };
+        drop(stale_reservation);
+        assert!(
+            slot.lock()
+                .expect("lock")
+                .as_ref()
+                .is_some_and(|(g, _)| *g == 2),
+            "dropping an older StartingReservation must not clear a newer generation"
+        );
+    }
+
+    /// Regression for #135: aborting a `disconnect()` future while teardown is
+    /// still paused keeps the completion receiver stored so a subsequent
+    /// `disconnect()` still waits for teardown to complete.
+    #[tokio::test]
+    async fn test_aborted_disconnect_preserves_teardown_wait_for_second_caller() {
+        let streamer = DynamicMarketStreamer::new(HashSet::new());
+        *streamer.is_connected.write().await = true;
+
+        let signal = Arc::new(Notify::new());
+        let release_teardown = Arc::new(Notify::new());
+        let (stopped_tx, stopped_rx) = tokio::sync::watch::channel(None);
+        *streamer.shutdown_signal.write().await = Some(Arc::clone(&signal));
+        *streamer.stopped_signal.write().await = Some(stopped_rx);
+
+        let release = Arc::clone(&release_teardown);
+        let teardown_task = tokio::spawn(async move {
+            signal.notified().await;
+            release.notified().await;
+            let _ = stopped_tx.send(Some(ShutdownOutcome::Clean));
+        });
+
+        // First disconnect is aborted while teardown is still paused.
+        let mut first = streamer.clone();
+        let h1 = tokio::spawn(async move { first.disconnect().await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        h1.abort();
+        let _ = h1.await;
+
+        // Another clone calling start() before teardown finishes must also
+        // wait instead of overwriting `stopped_signal`.
+        let mut starter = streamer.clone();
+        let mut h_start = tokio::spawn(async move { starter.start().await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut h_start)
+                .await
+                .is_err(),
+            "start() from another clone must wait while prior teardown is still paused"
+        );
+
+        // Second disconnect must still wait until teardown actually finishes.
+        let mut second = streamer.clone();
+        let mut h2 = tokio::spawn(async move { second.disconnect().await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut h2)
+                .await
+                .is_err(),
+            "second disconnect must wait while teardown is still paused"
+        );
+
+        release_teardown.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), h_start)
+            .await
+            .expect("start completes once teardown finishes")
+            .expect("start task joined")
+            .expect("start succeeds");
+        tokio::time::timeout(Duration::from_secs(2), h2)
+            .await
+            .expect("second disconnect completes once teardown finishes")
+            .expect("second disconnect task joined")
+            .expect("second disconnect succeeds");
+        assert!(streamer.stopped_signal.read().await.is_none());
+        teardown_task.await.expect("teardown task exited");
+
+        // When a prior session already ended on its own (`Some(Clean)` is
+        // already stored), start() clears the stale receiver without waiting.
+        let (done_tx, done_rx) = tokio::sync::watch::channel(Some(ShutdownOutcome::Clean));
+        *streamer.stopped_signal.write().await = Some(done_rx);
+        let mut restart = streamer.clone();
+        tokio::time::timeout(Duration::from_millis(200), restart.start())
+            .await
+            .expect("start after self-ended session must not wait")
+            .expect("start succeeds");
+        assert!(streamer.stopped_signal.read().await.is_none());
+        drop(done_tx);
+    }
+
+    /// Regression for #135: a failed transport close surfaces an error to the
+    /// waiting `disconnect()` caller instead of silently succeeding.
+    #[tokio::test]
+    async fn test_disconnect_surfaces_failed_transport_close() {
+        let mut streamer = DynamicMarketStreamer::new(HashSet::new());
+        *streamer.is_connected.write().await = true;
+
+        let signal = Arc::new(Notify::new());
+        let (stopped_tx, stopped_rx) = tokio::sync::watch::channel(None);
+        *streamer.shutdown_signal.write().await = Some(Arc::clone(&signal));
+        *streamer.stopped_signal.write().await = Some(stopped_rx);
+
+        let conn_task = tokio::spawn(async move {
+            signal.notified().await;
+            let _ = stopped_tx.send(Some(ShutdownOutcome::Failed("transport reset".to_string())));
+        });
+
+        let err = streamer
+            .disconnect()
+            .await
+            .expect_err("failed transport close must return an error");
+        assert!(
+            matches!(err, crate::error::AppError::WebSocketError(ref msg) if msg.contains("transport reset")),
+            "expected WebSocketError with transport failure detail, got {err:?}"
+        );
+        assert!(streamer.stopped_signal.read().await.is_none());
+        conn_task.await.expect("mock connection task exited");
+    }
+
+    /// Regression for #135: a failed transport close during teardown is logged
+    /// and does not abort `reconnect()` (so `add`/`remove` still proceed).
+    #[tokio::test]
+    async fn test_reconnect_continues_after_failed_transport_close() {
+        let streamer = DynamicMarketStreamer::new(HashSet::new());
+        streamer.epics.write().await.insert(TEST_EPIC.to_string());
+        *streamer.is_connected.write().await = true;
+        let gen_before = streamer.generation.fetch_add(1, Ordering::SeqCst) + 1;
+
+        let signal = Arc::new(Notify::new());
+        let (stopped_tx, stopped_rx) = tokio::sync::watch::channel(None);
+        *streamer.shutdown_signal.write().await = Some(Arc::clone(&signal));
+        *streamer.stopped_signal.write().await = Some(stopped_rx);
+
+        let conn_task = tokio::spawn(async move {
+            signal.notified().await;
+            let _ = stopped_tx.send(Some(ShutdownOutcome::Failed("transport reset".to_string())));
+        });
+
+        // Removing the last EPIC triggers `reconnect()`, which waits for the
+        // old task to finish, logs the close error, and continues into
+        // `start_internal` (returning Ok(()) offline because no EPICs remain).
+        streamer
+            .remove(TEST_EPIC.to_string())
+            .await
+            .expect("failed close must not abort reconnect");
+
+        assert!(streamer.get_epics().await.is_empty());
+        assert!(streamer.stopped_signal.read().await.is_none());
+        assert_ne!(streamer.generation.load(Ordering::SeqCst), gen_before);
+        conn_task.await.expect("mock connection task exited");
     }
 }
