@@ -44,3 +44,17 @@ jobs:
 
       - name: Build
         run: make build
+
+  msrv:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rs/toolchain@v1
+        with:
+          profile: minimal
+          toolchain: "1.99"
+          override: true
+
+      - name: Check MSRV (1.99)
+        run: cargo check --all-features

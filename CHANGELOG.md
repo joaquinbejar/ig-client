@@ -17,6 +17,9 @@
 - All interpolated REST path segments and query parameters in `Client` are now
   RFC-3986 percent-encoded, and `.` / `..` path segments are rejected with
   `AppError::InvalidInput` before dispatch (#139).
+- Set minimum supported Rust version (MSRV) to `1.99` and upgrade
+  `lightstreamer-rs` to `1.1` along with workspace dependencies to their latest
+  stable releases.
 
 ### Changed (breaking)
 

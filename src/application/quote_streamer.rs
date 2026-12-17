@@ -364,6 +364,15 @@ impl QuoteStreamer {
                     Some(SessionEvent::RequestRejected(e)) => {
                         warn!(error = %e, "IG refused a quote streaming control request");
                     }
+                    Some(SessionEvent::RequestNotSent { reason }) => {
+                        warn!(%reason, "a quote streaming control request never left the client");
+                    }
+                    Some(SessionEvent::RequestOutcomeUncertain { reason }) => {
+                        warn!(
+                            %reason,
+                            "a quote streaming control request outcome is uncertain; subscription state may be stale"
+                        );
+                    }
                     Some(other) => debug!(event = ?other, "quote streaming session event"),
                 }
             }
