@@ -1038,4 +1038,36 @@ mod tests {
             .expect("waiter joined");
         assert_ne!(streamer.generation.load(Ordering::SeqCst), gen_before);
     }
+
+    /// Regression for #135: if another clone calls `disconnect()` between
+    /// `stop_active_locked()` and `start_internal(Some(stopped_gen))`, the
+    /// generation mismatch causes `start_internal` to abort cleanly without
+    /// opening a new session.
+    #[tokio::test]
+    async fn test_start_internal_aborts_when_disconnect_advances_generation() {
+        let streamer = DynamicMarketStreamer::new(HashSet::new());
+        streamer.epics.write().await.insert(TEST_EPIC.to_string());
+
+        let stopped_gen = {
+            let _lifecycle = streamer.lifecycle_lock.lock().await;
+            streamer
+                .stop_active_locked()
+                .await
+                .expect("stop_active_locked succeeds")
+        };
+
+        // Another clone calls disconnect() in the gap before start_internal().
+        let mut clone = streamer.clone();
+        clone.disconnect().await.expect("clone disconnect succeeds");
+
+        // start_internal with the stale expected generation must abort cleanly
+        // (no network I/O) and leave both `is_connected` and `starting_cancel`
+        // cleared.
+        streamer
+            .start_internal(Some(stopped_gen))
+            .await
+            .expect("stale start_internal aborts cleanly");
+        assert!(!*streamer.is_connected.read().await);
+        assert!(streamer.starting_cancel.read().await.is_none());
+    }
 }
