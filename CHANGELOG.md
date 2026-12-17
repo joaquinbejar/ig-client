@@ -52,8 +52,9 @@
   `(exchange, epic)` with idempotent legacy migration (including repair of
   cross-exchange node references) so IG EU and IG UK catalogs coexist cleanly
   in one PostgreSQL database (#129).
-- Parse naive IG `snapshotTimeUTC` / `snapshotTime` strings as UTC instead of
-  local machine timezone (#130).
+- Prefer explicit UTC market timestamps (`updateTimeUTC`) and reject ambiguous
+  local `updateTime` values when persisting market instruments instead of
+  interpreting them in the local machine timezone (#130).
 - Batch `HistoricalPricesDatabaseService::store_prices` using PostgreSQL
   `UNNEST` in chunks of 500 with intra-batch deduplication (#141).
 
