@@ -114,7 +114,7 @@ collects logs through the `log` facade.
 
 #### Requirements
 
-- Rust 2024 edition on the stable toolchain.
+- Rust 2024 edition (MSRV 1.99) on the stable toolchain.
 - An IG Markets account (demo or live) and API credentials.
 - A PostgreSQL database (optional, only for the persistence layer).
 

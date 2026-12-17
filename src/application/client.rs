@@ -2630,6 +2630,12 @@ impl StreamerClient {
                 SessionEvent::RequestNotSent { reason } => {
                     warn!(%reason, "A streaming control request never left the client");
                 }
+                SessionEvent::RequestOutcomeUncertain { reason } => {
+                    warn!(
+                        %reason,
+                        "A streaming control request outcome is uncertain; subscription state may be stale"
+                    );
+                }
                 // The raw line can carry market data, so it stays at TRACE.
                 SessionEvent::Unrecognized { line } => {
                     trace!(%line, "Unrecognized streaming notification");
