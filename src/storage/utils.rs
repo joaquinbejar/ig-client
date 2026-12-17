@@ -445,5 +445,55 @@ mod tests {
         assert_eq!(parsed.currency, "GBP");
         assert_eq!(parsed.pnl_eur, None);
         assert!(!parsed.is_fee);
+
+        // Legacy IG EU row with currency symbol "E" must keep pnl_eur and is_fee
+        // during backfill rather than overwriting them with NULL / false.
+        let raw_eur_symbol = serde_json::json!({
+            "date": "2024-01-15",
+            "dateUtc": "2024-01-15T10:30:00",
+            "openDateUtc": "2024-01-15T10:30:00",
+            "instrumentName": "Fee",
+            "period": "-",
+            "profitAndLoss": "E-0.40",
+            "transactionType": "WITH",
+            "reference": "LEGACY-EUR-E-1",
+            "openLevel": "0",
+            "closeLevel": "0",
+            "size": "0",
+            "currency": "E",
+            "cashTransaction": true
+        })
+        .to_string();
+        let parsed_eur =
+            parse_legacy_transaction_raw(&raw_eur_symbol).expect("legacy 'E' payload parses");
+        assert_eq!(parsed_eur.amount, -0.40);
+        assert_eq!(parsed_eur.currency, "EUR");
+        assert_eq!(parsed_eur.pnl_eur, Some(-0.40));
+        assert!(parsed_eur.is_fee);
+
+        // Legacy IG UK row with currency symbol "£" must normalize to "GBP"
+        // with pnl_eur = None and is_fee = false.
+        let raw_gbp_symbol = serde_json::json!({
+            "date": "2024-01-15",
+            "dateUtc": "2024-01-15T10:30:00",
+            "openDateUtc": "2024-01-15T10:30:00",
+            "instrumentName": "Withdrawal",
+            "period": "-",
+            "profitAndLoss": "£-0.50",
+            "transactionType": "WITH",
+            "reference": "LEGACY-GBP-SYM-1",
+            "openLevel": "0",
+            "closeLevel": "0",
+            "size": "0",
+            "currency": "£",
+            "cashTransaction": true
+        })
+        .to_string();
+        let parsed_gbp_sym =
+            parse_legacy_transaction_raw(&raw_gbp_symbol).expect("legacy '£' payload parses");
+        assert_eq!(parsed_gbp_sym.amount, -0.50);
+        assert_eq!(parsed_gbp_sym.currency, "GBP");
+        assert_eq!(parsed_gbp_sym.pnl_eur, None);
+        assert!(!parsed_gbp_sym.is_fee);
     }
 }

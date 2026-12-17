@@ -22,9 +22,9 @@
 
 ### Added
 
-- Support IG UK two-level `OPTIONS` categories (`referenceEpic` / `maturityType`
-  filtering) and `totalPages`-aware pagination while remaining backwards
-  compatible with IG EU (#144).
+- Support IG UK two-level `OPTIONS` categories via `CategoryInstrumentsQuery`
+  (`referenceEpic` / `maturityType` filtering) and `totalPages`-aware pagination
+  while remaining backwards compatible with IG EU (#144).
 - `AppError::HistoryPagination` for 1-based paginated history endpoints
   (`history/transactions` and `indicativecostsandcharges/history`) when page
   metadata is invalid, inconsistent (shrinking or zeroed mid-traversal), or
@@ -48,16 +48,28 @@
 
 ### Changed (breaking)
 
+- `MarketService` adds a new required method `get_category_instruments_filtered`
+  accepting `CategoryInstrumentsQuery`, and `MarketData`, `CategoryInstrument`,
+  and `CategoryInstrumentsMetadata` add new public fields for IG UK two-level
+  categories and pagination (#144). Custom `MarketService` implementations (e.g.
+  mocks) and exhaustive struct literals must be updated.
+- `AppError` (which is not `#[non_exhaustive]`) adds the
+  `AppError::HistoryPagination` variant (#138); exhaustive `match` arms without
+  a wildcard must handle it.
 - `StoreTransaction` now implements `TryFrom<AccountTransaction>` (instead of
   infallible `From<AccountTransaction>`), returning `AppError::InvalidInput` on
   unparseable amounts or dates (#132).
 - `StoreTransaction` adds native `amount: f64` and `currency: String` fields
-  and changes `pnl_eur` from `f64` to `Option<f64>` (`Some(amount)` only for
-  EUR transactions, `None` for non-EUR currencies such as GBP) (#132).
+  (normalizing IG symbols `E`/`€` → `EUR`, `£` → `GBP`, `$` → `USD`) and changes
+  `pnl_eur` from `f64` to `Option<f64>` (`Some(amount)` only for EUR
+  transactions, `None` for non-EUR currencies such as GBP) (#132).
   - **Upgrade notes**: Replace `StoreTransaction::from(tx)` with
     `StoreTransaction::try_from(tx)?`, read `tx.amount` / `tx.currency` for
-    native amounts, and handle `tx.pnl_eur` as `Option<f64>`. Existing
-    `ig_options` tables are migrated automatically by
+    native amounts, and handle `tx.pnl_eur` as `Option<f64>`. Note that
+    `TransactionList::try_from_vec` stops on the first invalid row (for example
+    an empty or `"-"` `profitAndLoss`); callers that want partial ingestion
+    should convert row by row with `StoreTransaction::try_from` and log any
+    failing rows. Existing `ig_options` tables are migrated automatically by
     `initialize_ig_options_table` (`pnl_eur` made nullable, `amount` and
     `currency` columns added, and legacy rows backfilled from `raw` with
     `pnl_eur` cleared for non-EUR currencies; if any rows had non-JSON `raw`
