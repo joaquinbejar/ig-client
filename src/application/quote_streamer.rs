@@ -293,8 +293,9 @@ struct RetirementHandle {
 
 /// Action decided under `state.lock()` for an EPIC lookup.
 enum EntryAction {
-    /// Reuse existing healthy or within-grace entry.
-    Reuse(watch::Receiver<TaggedQuote>),
+    /// Reuse existing healthy or within-grace entry (carrying its receiver and
+    /// immutable `entry_gen` captured under `state.lock()`).
+    Reuse(watch::Receiver<TaggedQuote>, u64),
     /// Another retirement for this EPIC is already in flight; await `done_rx`
     /// outside the lock and re-check (failing if retirement timed out).
     WaitRetirement(watch::Receiver<RetirementOutcome>),
@@ -533,7 +534,7 @@ impl StreamerState {
             {
                 self.recovery_attempts.remove(epic);
                 entry.last_used = now;
-                return Ok(EntryAction::Reuse(entry.latest.clone()));
+                return Ok(EntryAction::Reuse(entry.latest.clone(), entry.entry_gen));
             }
 
             // Never retire or burn recovery attempts while the transport is
@@ -541,7 +542,7 @@ impl StreamerState {
             // can arrive until the connection is back.
             if !session_connected {
                 entry.last_used = now;
-                return Ok(EntryAction::Reuse(entry.latest.clone()));
+                return Ok(EntryAction::Reuse(entry.latest.clone(), entry.entry_gen));
             }
 
             // An entry created in an older session generation is pinned to that
@@ -570,7 +571,7 @@ impl StreamerState {
             let elapsed = now.saturating_duration_since(entry.created_at);
             if elapsed < activation_timeout {
                 entry.last_used = now;
-                return Ok(EntryAction::Reuse(entry.latest.clone()));
+                return Ok(EntryAction::Reuse(entry.latest.clone(), entry.entry_gen));
             }
 
             // Entry never received `SUBOK` for `current_gen` within
@@ -823,6 +824,7 @@ where
             Output = Result<
                 (
                     watch::Receiver<TaggedQuote>,
+                    u64,
                     Arc<AtomicU64>,
                     watch::Receiver<u64>,
                 ),
@@ -833,7 +835,7 @@ where
     let deadline = tokio::time::Instant::now() + wait;
     let mut is_reacquire = false;
     loop {
-        let (mut latest, session_gen, mut gen_watch) = if is_reacquire {
+        let (mut latest, entry_gen, session_gen, mut gen_watch) = if is_reacquire {
             match tokio::time::timeout_at(deadline, acquire()).await {
                 Ok(res) => res?,
                 Err(_) => return Ok(None),
@@ -842,7 +844,6 @@ where
             is_reacquire = true;
             acquire().await?
         };
-        let watched_gen = *gen_watch.borrow();
         let min_gen = session_gen.load(Ordering::Acquire);
         if let Some(quote) = current_quote_for_gen(&latest, min_gen) {
             return Ok(Some(quote));
@@ -852,7 +853,7 @@ where
                 let required_gen = session_gen.load(Ordering::Acquire);
                 opt.as_ref().is_some_and(|(g, _)| *g >= required_gen)
             });
-            let wait_gen = gen_watch.wait_for(|&g| g > watched_gen);
+            let wait_gen = gen_watch.wait_for(|&g| g > entry_gen);
             tokio::select! {
                 biased;
                 res = wait_gen => QuoteWaitStep::GenAdvanced(res.is_ok()),
@@ -874,12 +875,12 @@ where
                 // generation stream and subscribe afresh within `deadline`.
             }
             Ok(QuoteWaitStep::Quote(Err(_))) => {
-                if *gen_watch.borrow() > watched_gen {
+                if *gen_watch.borrow() > entry_gen {
                     continue;
                 }
-                if session_gen.load(Ordering::Acquire) > watched_gen
+                if session_gen.load(Ordering::Acquire) > entry_gen
                     && matches!(
-                        tokio::time::timeout_at(deadline, gen_watch.wait_for(|&g| g > watched_gen))
+                        tokio::time::timeout_at(deadline, gen_watch.wait_for(|&g| g > entry_gen))
                             .await,
                         Ok(Ok(_))
                     )
@@ -951,6 +952,7 @@ impl QuoteStreamer {
     ) -> Result<
         (
             watch::Receiver<TaggedQuote>,
+            u64,
             Arc<AtomicU64>,
             watch::Receiver<u64>,
         ),
@@ -1023,7 +1025,7 @@ impl QuoteStreamer {
                     current_uncertain_epoch,
                     session_connected,
                 )? {
-                    EntryAction::Reuse(rx) => Some((rx, gen_arc, gen_watch)),
+                    EntryAction::Reuse(rx, entry_gen) => Some((rx, entry_gen, gen_arc, gen_watch)),
                     EntryAction::WaitRetirement(done_rx) => {
                         wait_retirement = Some(done_rx);
                         None
@@ -1131,7 +1133,7 @@ impl QuoteStreamer {
                             subscribed = guard.entries.len(),
                             "quote subscription added"
                         );
-                        Some((rx, gen_arc, gen_watch))
+                        Some((rx, current_gen, gen_arc, gen_watch))
                     }
                 }
             };
@@ -1653,7 +1655,7 @@ mod tests {
                 uncertain_epoch,
                 session_connected,
             )? {
-                EntryAction::Reuse(rx) => return Ok(Some(rx)),
+                EntryAction::Reuse(rx, _) => return Ok(Some(rx)),
                 EntryAction::Subscribe => return Ok(None),
                 EntryAction::WaitRetirement(mut done_rx) => {
                     let outcome = done_rx
@@ -2498,12 +2500,12 @@ mod tests {
                 let gen_arc = Arc::clone(&gen_for_caller);
                 let gw = gen_watch_for_caller.clone();
                 let call_idx = calls_for_caller.fetch_add(1, Ordering::SeqCst);
-                let rx = if call_idx == 0 {
-                    q1_rx.clone()
+                let (rx, entry_gen) = if call_idx == 0 {
+                    (q1_rx.clone(), 1)
                 } else {
-                    q2_rx.clone()
+                    (q2_rx.clone(), 2)
                 };
-                async move { Ok((rx, gen_arc, gw)) }
+                async move { Ok((rx, entry_gen, gen_arc, gw)) }
             })
             .await
         });
@@ -2586,12 +2588,12 @@ mod tests {
                     let g = Arc::clone(&g_c);
                     let gw = gw_c.clone();
                     let idx = c_c.fetch_add(1, Ordering::SeqCst);
-                    let rx = if idx == 0 {
-                        old_rx.clone()
+                    let (rx, entry_gen) = if idx == 0 {
+                        (old_rx.clone(), 1)
                     } else {
-                        new_rx.clone()
+                        (new_rx.clone(), 2)
                     };
-                    async move { Ok((rx, g, gw)) }
+                    async move { Ok((rx, entry_gen, g, gw)) }
                 })
                 .await
             });
@@ -2645,7 +2647,7 @@ mod tests {
                 let idx = c3.fetch_add(1, Ordering::SeqCst);
                 async move {
                     if idx == 0 {
-                        Ok((rx, g, gw))
+                        Ok((rx, 1, g, gw))
                     } else {
                         std::future::pending::<()>().await;
                         unreachable!()
@@ -2660,6 +2662,53 @@ mod tests {
         .expect("stalled second acquire must be bounded by original 10 ms deadline")
         .expect("timeout returns Ok(None), not Err");
         assert!(stalled_res.is_none());
+
+        // Part 4: if replacement publishes generation 2 in the gap AFTER the
+        // state lock is released and BEFORE `wait_quote_with_reacquire` reads
+        // `gen_watch`, comparing against the entry's locked `entry_gen` (1)
+        // still detects `2 > 1` immediately and reacquires the gen-2 receiver
+        // even when the gen-1 sender stays open.
+        let s_gen4 = Arc::new(AtomicU64::new(1));
+        let (gw_tx4, gw_rx4) = watch::channel(1u64);
+        let (_old_tx4, old_rx4) = watch::channel::<TaggedQuote>(None);
+        let (_new_tx4, new_rx4) = watch::channel::<TaggedQuote>(Some((
+            2,
+            StreamQuote {
+                epic: epic.to_string(),
+                bid: Some(300.0),
+                offer: Some(301.0),
+                dealing_flag: Some("DEAL".to_string()),
+                timestamp: Some(4),
+                received_at: Utc::now(),
+            },
+        )));
+        let calls4 = Arc::new(AtomicU64::new(0));
+        let g4 = Arc::clone(&s_gen4);
+        let c4 = Arc::clone(&calls4);
+        let gap_quote = tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_quote_with_reacquire(Duration::from_secs(1), move || {
+                let g = Arc::clone(&g4);
+                let gw = gw_rx4.clone();
+                let idx = c4.fetch_add(1, Ordering::SeqCst);
+                let rx = if idx == 0 {
+                    // Simulate replacement publishing gen 2 right after
+                    // releasing `state.lock()` while returning the gen-1 rx.
+                    g.store(2, Ordering::Release);
+                    let _ = gw_tx4.send(2);
+                    (old_rx4.clone(), 1)
+                } else {
+                    (new_rx4.clone(), 2)
+                };
+                async move { Ok((rx.0, rx.1, g, gw)) }
+            }),
+        )
+        .await
+        .expect("gap replacement must reacquire immediately without timing out")
+        .expect("ok")
+        .expect("fresh gen-2 snapshot received");
+        assert_eq!(gap_quote.bid, Some(300.0));
+        assert_eq!(calls4.load(Ordering::SeqCst), 2);
     }
 
     /// Regression for #157: after an outage longer than `activation_timeout`,
@@ -2701,7 +2750,7 @@ mod tests {
                     connected.load(Ordering::Acquire),
                 )
                 .expect("queued lookup ahead of reconnect must reuse");
-            assert!(matches!(action, EntryAction::Reuse(_)));
+            assert!(matches!(action, EntryAction::Reuse(_, _)));
             assert!(!dropped.load(Ordering::SeqCst));
         }
 
@@ -2730,7 +2779,7 @@ mod tests {
                     connected.load(Ordering::Acquire),
                 )
                 .expect("post-reconnect lookup gets fresh grace window");
-            assert!(matches!(action, EntryAction::Reuse(_)));
+            assert!(matches!(action, EntryAction::Reuse(_, _)));
             assert!(!dropped.load(Ordering::SeqCst));
         }
     }
