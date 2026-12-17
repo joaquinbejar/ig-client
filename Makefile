@@ -1,7 +1,7 @@
 # Makefile for common tasks in a Rust project
 # Detect current branch
 CURRENT_BRANCH := $(shell git rev-parse --abbrev-ref HEAD)
-ZIP_NAME = OptionStratLib.zip
+ZIP_NAME = ig-client.zip
 
 
 # Default target
@@ -27,10 +27,10 @@ test:
 fmt:
 	cargo +stable fmt --all
 
-# Check formatting
+# Check formatting across the entire workspace (including example crates)
 .PHONY: fmt-check
 fmt-check:
-	cargo +stable fmt --check
+	cargo +stable fmt --all --check
 
 # Run Clippy for linting
 .PHONY: lint
@@ -160,13 +160,12 @@ check-spanish:
 
 .PHONY: zip
 zip:
-	@echo "Creating $(ZIP_NAME) without any 'target' directories, 'Cargo.lock', and hidden files..."
-	@find . -type f \
-		! -path "*/target/*" \
-		! -path "./.*" \
-		! -name "Cargo.lock" \
-		! -name ".*" \
-		| zip -@ $(ZIP_NAME)
+	@git rev-parse --is-inside-work-tree >/dev/null 2>&1 || (echo "❌  make zip must be run inside a Git checkout"; exit 1)
+	@echo "Creating $(ZIP_NAME) from tracked Git tree (HEAD)..."
+	@tmp_dir="$$(mktemp -d)"; \
+	trap 'rm -rf "$$tmp_dir"' EXIT; \
+	git archive --format=zip --output="$$tmp_dir/archive.zip" HEAD -- . ':!.*' ':!*/.*' ':!Cargo.lock' \
+		&& mv -f "$$tmp_dir/archive.zip" "$(ZIP_NAME)"
 	@echo "$(ZIP_NAME) created successfully."
 
 
