@@ -831,8 +831,17 @@ where
         >,
 {
     let deadline = tokio::time::Instant::now() + wait;
+    let mut is_reacquire = false;
     loop {
-        let (mut latest, session_gen, mut gen_watch) = acquire().await?;
+        let (mut latest, session_gen, mut gen_watch) = if is_reacquire {
+            match tokio::time::timeout_at(deadline, acquire()).await {
+                Ok(res) => res?,
+                Err(_) => return Ok(None),
+            }
+        } else {
+            is_reacquire = true;
+            acquire().await?
+        };
         let watched_gen = *gen_watch.borrow();
         let min_gen = session_gen.load(Ordering::Acquire);
         if let Some(quote) = current_quote_for_gen(&latest, min_gen) {
@@ -845,8 +854,9 @@ where
             });
             let wait_gen = gen_watch.wait_for(|&g| g > watched_gen);
             tokio::select! {
-                res = wait_quote => QuoteWaitStep::Quote(res.map(|v| v.clone())),
+                biased;
                 res = wait_gen => QuoteWaitStep::GenAdvanced(res.is_ok()),
+                res = wait_quote => QuoteWaitStep::Quote(res.map(|v| v.clone())),
             }
         })
         .await;
@@ -863,7 +873,22 @@ where
                 // Session was replaced while waiting: loop to retire the old
                 // generation stream and subscribe afresh within `deadline`.
             }
-            Ok(QuoteWaitStep::Quote(Err(_)) | QuoteWaitStep::GenAdvanced(false)) | Err(_) => {
+            Ok(QuoteWaitStep::Quote(Err(_))) => {
+                if *gen_watch.borrow() > watched_gen {
+                    continue;
+                }
+                if session_gen.load(Ordering::Acquire) > watched_gen
+                    && matches!(
+                        tokio::time::timeout_at(deadline, gen_watch.wait_for(|&g| g > watched_gen))
+                            .await,
+                        Ok(Ok(_))
+                    )
+                {
+                    continue;
+                }
+                return Ok(None);
+            }
+            Ok(QuoteWaitStep::GenAdvanced(false)) | Err(_) => {
                 return Ok(None);
             }
         }
@@ -2533,6 +2558,108 @@ mod tests {
             2,
             "lone caller must reacquire subscription after session replacement"
         );
+
+        // Part 2: when the old quote sender closes simultaneously with a
+        // generation bump (both select branches ready), 100/100 trials must
+        // reacquire and return the replacement snapshot instead of `None`.
+        for _ in 0..100 {
+            let s_gen = Arc::new(AtomicU64::new(1));
+            let (gw_tx, gw_rx) = watch::channel(1u64);
+            let (old_tx, old_rx) = watch::channel::<TaggedQuote>(None);
+            let (new_tx, new_rx) = watch::channel::<TaggedQuote>(Some((
+                2,
+                StreamQuote {
+                    epic: epic.to_string(),
+                    bid: Some(250.0),
+                    offer: Some(251.0),
+                    dealing_flag: Some("DEAL".to_string()),
+                    timestamp: Some(3),
+                    received_at: Utc::now(),
+                },
+            )));
+            let calls = Arc::new(AtomicU64::new(0));
+            let g_c = Arc::clone(&s_gen);
+            let c_c = Arc::clone(&calls);
+            let gw_c = gw_rx.clone();
+            let h = tokio::spawn(async move {
+                wait_quote_with_reacquire(Duration::from_secs(1), move || {
+                    let g = Arc::clone(&g_c);
+                    let gw = gw_c.clone();
+                    let idx = c_c.fetch_add(1, Ordering::SeqCst);
+                    let rx = if idx == 0 {
+                        old_rx.clone()
+                    } else {
+                        new_rx.clone()
+                    };
+                    async move { Ok((rx, g, gw)) }
+                })
+                .await
+            });
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while calls.load(Ordering::SeqCst) < 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("acquired old rx");
+
+            // Advance generation AND drop old sender before polling waiter.
+            s_gen.store(2, Ordering::Release);
+            let _ = gw_tx.send(2);
+            drop(old_tx);
+
+            let got = tokio::time::timeout(Duration::from_secs(1), h)
+                .await
+                .expect("waiter finished")
+                .expect("joined")
+                .expect("ok")
+                .expect("must reacquire and return replacement quote instead of None");
+            assert_eq!(got.bid, Some(250.0));
+            drop(new_tx);
+        }
+
+        // Part 3: a stalled second `acquire` after generation replacement is
+        // bounded by the original `wait` deadline (10 ms) and returns `Ok(None)`
+        // well before an 80 ms outer timeout.
+        let s_gen3 = Arc::new(AtomicU64::new(1));
+        let (gw_tx3, gw_rx3) = watch::channel(1u64);
+        let (_q_tx3, q_rx3) = watch::channel::<TaggedQuote>(None);
+        let calls3 = Arc::new(AtomicU64::new(0));
+        let g3 = Arc::clone(&s_gen3);
+        let c3 = Arc::clone(&calls3);
+        let stalled_res = tokio::time::timeout(Duration::from_millis(80), async move {
+            let gw_trigger = gw_tx3;
+            let gen_trigger = Arc::clone(&g3);
+            let calls_trigger = Arc::clone(&c3);
+            let trigger_task = tokio::spawn(async move {
+                while calls_trigger.load(Ordering::SeqCst) < 1 {
+                    tokio::task::yield_now().await;
+                }
+                gen_trigger.store(2, Ordering::Release);
+                let _ = gw_trigger.send(2);
+            });
+            let res = wait_quote_with_reacquire(Duration::from_millis(10), move || {
+                let g = Arc::clone(&g3);
+                let gw = gw_rx3.clone();
+                let rx = q_rx3.clone();
+                let idx = c3.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if idx == 0 {
+                        Ok((rx, g, gw))
+                    } else {
+                        std::future::pending::<()>().await;
+                        unreachable!()
+                    }
+                }
+            })
+            .await;
+            let _ = trigger_task.await;
+            res
+        })
+        .await
+        .expect("stalled second acquire must be bounded by original 10 ms deadline")
+        .expect("timeout returns Ok(None), not Err");
+        assert!(stalled_res.is_none());
     }
 
     /// Regression for #157: after an outage longer than `activation_timeout`,
