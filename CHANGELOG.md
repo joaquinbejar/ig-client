@@ -21,9 +21,12 @@
     ```sql
     SELECT id, reference, amount, currency, pnl_eur, is_fee, raw
     FROM ig_options
-    WHERE raw ~ '"profitAndLoss"\s*:\s*"([+-][^"]*[+-]|[^"]*(--|\+\+|\+-|-\+))';
+    WHERE raw ~ '"profitAndLoss"\s*:\s*"[^"]*[+-][^"]*[+-]';
     ```
-    Review any matching rows manually and delete/re-import or correct them.
+    Preserve any matching rows, verify the true amount against the broker
+    statement, and validate the corrected replacement before updating the stored
+    row (do not delete and blindly re-import the same malformed broker payload,
+    as the updated parser now rejects duplicate signs).
 
 ## [0.22.0] - 2026-12-17
 
