@@ -346,6 +346,16 @@ impl StreamerState {
         if replaced {
             self.recovery_attempts.clear();
             self.blocked_epics.clear();
+            // Any timed-out retirement still draining an old-session
+            // unsubscribe is obsolete once the server replaced the session.
+            self.retiring.retain(|_, handle| {
+                if *handle.done_rx.borrow() == RetirementOutcome::Failed {
+                    handle.task.abort();
+                    false
+                } else {
+                    true
+                }
+            });
         }
         for entry in self.entries.values_mut() {
             if entry.activated_gen.load(Ordering::Acquire) < current_gen {
@@ -357,17 +367,25 @@ impl StreamerState {
 
     /// Reaps completed or finished (e.g. panicked) retirement handles across
     /// all EPICs so cancelled callers moving to other EPICs cannot accumulate
-    /// handles indefinitely. Any EPIC whose retirement failed (or exited
-    /// without completing) is recorded in `blocked_epics` until the session is
-    /// replaced or reopened so subsequent lookups cannot overlap.
+    /// handles indefinitely.
+    ///
+    /// A timed-out retirement (`Failed`) whose background unsubscribe is still
+    /// draining stays in `retiring` so callers fail fast without overlapping
+    /// until the delete finishes and flips the outcome to `Completed`. If a
+    /// retirement task exits without completing (e.g. panicked), the EPIC is
+    /// recorded in `blocked_epics` until the session is replaced or reopened.
     fn reap_finished_retirements(&mut self) {
         let blocked = &mut self.blocked_epics;
         self.retiring.retain(|epic, handle| {
             let outcome = *handle.done_rx.borrow();
             match outcome {
-                RetirementOutcome::Pending if !handle.task.is_finished() => true,
                 RetirementOutcome::Completed => false,
-                RetirementOutcome::Failed | RetirementOutcome::Pending => {
+                RetirementOutcome::Pending | RetirementOutcome::Failed
+                    if !handle.task.is_finished() =>
+                {
+                    true
+                }
+                RetirementOutcome::Pending | RetirementOutcome::Failed => {
                     blocked.insert(epic.clone());
                     false
                 }
@@ -465,8 +483,16 @@ impl StreamerState {
         }
 
         // If a retirement is still in progress, let this caller wait on it
-        // outside the lock instead of racing a duplicate subscription.
+        // outside the lock instead of racing a duplicate subscription. If the
+        // retirement already hit its deadline and is still draining the
+        // unsubscribe in the background, fail fast without overlapping until
+        // the delete completes (which transitions the outcome to `Completed`).
         if let Some(handle) = self.retiring.get(epic) {
+            if *handle.done_rx.borrow() == RetirementOutcome::Failed {
+                return Err(AppError::WebSocketError(format!(
+                    "quote subscription retirement for {epic} is still draining on the current session"
+                )));
+            }
             return Ok(EntryAction::WaitRetirement(handle.done_rx.clone()));
         }
 
@@ -599,20 +625,24 @@ impl StreamerState {
 /// `old_entry.task` to observe `Unsubscribed`.
 ///
 /// - If `unsubscribe_fn` itself cannot be queued before `deadline` (e.g.
-///   Lightstreamer's bounded command queue is stalled), the old task is aborted
-///   and [`RetirementOutcome::Failed`] is published so callers do not start an
-///   overlapping subscription.
-/// - Once `unsubscribe_fn` returns, the delete is already ordered ahead of any
-///   subsequent `subscribe`; if `Unsubscribed` never arrives (for example, the
-///   original `add` never reached IG so IG refuses the delete via
-///   `SessionEvent::RequestRejected`), the old task is aborted after the
-///   remaining budget and [`RetirementOutcome::Completed`] is published so
-///   recovery proceeds immediately.
+///   Lightstreamer's bounded command queue is momentarily full), the old task
+///   is aborted and [`RetirementOutcome::Failed`] is published so callers fail
+///   fast without starting an overlapping subscription. The task then keeps
+///   draining `unsubscribe_fn` in the background (until completion or
+///   `shutdown`) and publishes [`RetirementOutcome::Completed`] once the delete
+///   is queued, unblocking the EPIC automatically on the same session.
+/// - Once `unsubscribe_fn` returns within `deadline`, the delete is already
+///   ordered ahead of any subsequent `subscribe`; if `Unsubscribed` never
+///   arrives (for example, the original `add` never reached IG so IG refuses
+///   the delete via `SessionEvent::RequestRejected`), the old task is aborted
+///   after the remaining budget and [`RetirementOutcome::Completed`] is
+///   published so recovery proceeds immediately.
 fn spawn_retirement_task<F, Fut>(
     mut old_entry: Entry,
     unsubscribe_fn: F,
     deadline: Duration,
     retire_tx: watch::Sender<RetirementOutcome>,
+    mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()>
 where
     F: FnOnce(Option<SubscriptionId>) -> Fut + Send + 'static,
@@ -621,13 +651,20 @@ where
     tokio::spawn(async move {
         let sub_id = old_entry.subscription_id;
         let end = tokio::time::Instant::now() + deadline;
-        if tokio::time::timeout_at(end, unsubscribe_fn(sub_id))
-            .await
-            .is_err()
-        {
+        let mut unsub_fut = std::pin::pin!(unsubscribe_fn(sub_id));
+        if tokio::time::timeout_at(end, &mut unsub_fut).await.is_err() {
             old_entry.task.abort();
             let _ = old_entry.task.await;
             let _ = retire_tx.send(RetirementOutcome::Failed);
+            if *shutdown.borrow_and_update() {
+                return;
+            }
+            tokio::select! {
+                _ = shutdown.changed() => return,
+                () = &mut unsub_fut => {
+                    let _ = retire_tx.send(RetirementOutcome::Completed);
+                }
+            }
             return;
         }
         if tokio::time::timeout_at(end, &mut old_entry.task)
@@ -917,6 +954,7 @@ impl QuoteStreamer {
                             },
                             RETIRE_UNSUB_GRACE,
                             retire_tx,
+                            self.inner.shutdown_tx.subscribe(),
                         );
                         guard.retiring.insert(
                             epic.to_string(),
@@ -2012,6 +2050,7 @@ mod tests {
         let log1 = Arc::clone(&command_log);
         let release1 = Arc::clone(&release_unsub);
         let ev1 = event_tx.clone();
+        let sd1 = shutdown_tx.subscribe();
         let h1 = tokio::spawn(async move {
             let done_rx = {
                 let mut guard = s1.lock().await;
@@ -2033,6 +2072,7 @@ mod tests {
                             },
                             Duration::from_secs(2),
                             retire_tx,
+                            sd1,
                         );
                         guard.retiring.insert(
                             epic.to_string(),
@@ -2145,11 +2185,16 @@ mod tests {
             panic!("expected StartRetirement");
         };
 
+        let release_unsub = Arc::new(tokio::sync::Notify::new());
+        let release_clone = Arc::clone(&release_unsub);
         let task = spawn_retirement_task(
             old_entry,
-            |_sub_id| std::future::pending::<()>(),
+            move |_sub_id| async move {
+                release_clone.notified().await;
+            },
             Duration::from_millis(40),
             retire_tx,
+            shutdown_tx.subscribe(),
         );
         state.retiring.insert(
             epic.to_string(),
@@ -2167,32 +2212,92 @@ mod tests {
         .expect("single deadline must bound stalled unsubscribe dispatch")
         .expect("retire_tx open");
         assert_eq!(*outcome, RetirementOutcome::Failed);
+        drop(outcome);
         assert!(
             dropped.load(Ordering::SeqCst),
             "old subscription stream must be aborted on retirement timeout"
         );
 
-        // Next lookup on the same session reaps the Failed handle into
-        // `blocked_epics` and refuses to subscribe without an ordered delete.
-        let blocked_err = state
+        // While the background unsubscribe is still draining, subsequent
+        // lookups on the same session fail fast without starting an
+        // overlapping subscription.
+        let draining_err = state
             .plan_entry_action(epic, base + timeout, timeout, cooldown, 4, 1, 1, true)
             .err()
-            .expect("EPIC must stay blocked on the same session after Failed retirement");
-        assert!(matches!(blocked_err, AppError::WebSocketError(_)));
-        assert!(state.blocked_epics.contains(epic));
+            .expect("EPIC must stay blocked while unsubscribe is still draining");
+        assert!(matches!(draining_err, AppError::WebSocketError(_)));
 
-        // Non-replaced reconnect (Preserved/Recovered) keeps the EPIC blocked.
+        // Non-replaced reconnect (Preserved/Recovered) keeps the draining
+        // retirement blocking the EPIC.
         state.on_session_connected(1, false, base + timeout * 2, 1);
-        assert!(state.blocked_epics.contains(epic));
+        let still_draining = state
+            .plan_entry_action(epic, base + timeout * 2, timeout, cooldown, 4, 1, 1, true)
+            .err()
+            .expect("Preserved/Recovered reconnect must not unblock draining retirement");
+        assert!(matches!(still_draining, AppError::WebSocketError(_)));
 
-        // Replacing the session clears `blocked_epics` so a fresh subscription
-        // can proceed cleanly on the new server-side session.
-        state.on_session_connected(2, true, base + timeout * 2, 1);
-        assert!(!state.blocked_epics.contains(epic));
+        // Once the stalled unsubscribe finally queues in the background, the
+        // retirement flips to `Completed` and the EPIC automatically unblocks
+        // on the SAME session without waiting for a session replacement.
+        release_unsub.notify_one();
+        let completed = tokio::time::timeout(
+            Duration::from_millis(300),
+            done_rx.wait_for(|&s| s == RetirementOutcome::Completed),
+        )
+        .await
+        .expect("late-completing unsubscribe must transition retirement to Completed")
+        .expect("retire_tx open");
+        assert_eq!(*completed, RetirementOutcome::Completed);
+        drop(completed);
+
         let unblocked = state
-            .plan_entry_action(epic, base + timeout * 2, timeout, cooldown, 4, 2, 1, true)
-            .expect("replaced session must unblock EPIC");
+            .plan_entry_action(epic, base + timeout * 2, timeout, cooldown, 4, 1, 1, true)
+            .expect("late-completing unsubscribe must unblock EPIC on the same session");
         assert!(matches!(unblocked, EntryAction::Subscribe));
+        assert!(state.retiring.is_empty());
+        assert!(state.blocked_epics.is_empty());
+
+        // Also verify that a permanently stalled retirement is aborted and
+        // unblocked immediately when `Continuity::Replaced` replaces the
+        // session.
+        let epic2 = "IX.D.STALLED2.IP";
+        let (_ev2, _act2, _dropped2) =
+            insert_mock_entry(&mut state, epic2, base, 0, 1, shutdown_tx.subscribe());
+        let EntryAction::StartRetirement {
+            old_entry: old2,
+            retire_tx: tx2,
+            done_rx: mut done_rx2,
+        } = state
+            .plan_entry_action(epic2, base + timeout, timeout, cooldown, 4, 1, 1, true)
+            .expect("plan retirement 2")
+        else {
+            panic!("expected StartRetirement");
+        };
+        let task2 = spawn_retirement_task(
+            old2,
+            |_sub_id| std::future::pending::<()>(),
+            Duration::from_millis(20),
+            tx2,
+            shutdown_tx.subscribe(),
+        );
+        state.retiring.insert(
+            epic2.to_string(),
+            RetirementHandle {
+                done_rx: done_rx2.clone(),
+                task: task2,
+            },
+        );
+        let _ = tokio::time::timeout(
+            Duration::from_millis(300),
+            done_rx2.wait_for(|&s| s == RetirementOutcome::Failed),
+        )
+        .await
+        .expect("second retirement hits deadline");
+        state.on_session_connected(2, true, base + timeout * 3, 1);
+        let replaced_unblocked = state
+            .plan_entry_action(epic2, base + timeout * 3, timeout, cooldown, 4, 2, 1, true)
+            .expect("replaced session must abort and unblock permanently stalled retirement");
+        assert!(matches!(replaced_unblocked, EntryAction::Subscribe));
     }
 
     /// Regression for #157: after an outage longer than `activation_timeout`,
@@ -2305,6 +2410,7 @@ mod tests {
             |_sub_id| async {},
             Duration::from_millis(40),
             retire_tx,
+            shutdown_tx.subscribe(),
         );
         state.retiring.insert(
             epic.to_string(),
@@ -2366,6 +2472,7 @@ mod tests {
                 },
                 Duration::from_secs(1),
                 retire_tx,
+                shutdown_tx.subscribe(),
             );
             state.retiring.insert(
                 epic,
