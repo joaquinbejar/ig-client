@@ -22,7 +22,7 @@ use crate::model::retry::RetryConfig;
 use reqwest::{Client, Method};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, watch};
 use tracing::{debug, error, info, warn};
 // `OAuthToken` and `chrono::Utc` are only referenced from the unit tests below
 // (the `Session` data type that used them in production moved to
@@ -131,6 +131,9 @@ fn ensure_oauth_session(session: Session) -> Result<Session, AppError> {
 /// - Account switching
 /// - Session management
 /// - Rate limiting for API requests
+type InFlightRefreshSlot =
+    StdMutex<Option<(u64, watch::Receiver<Option<Result<Session, String>>>)>>;
+
 pub struct Auth {
     config: Arc<Config>,
     client: Client,
@@ -142,6 +145,12 @@ pub struct Auth {
     /// Used by `force_refresh_if_unchanged` to collapse concurrent 401 refreshes
     /// for the same invalidated session into a single re-authentication.
     session_generation: AtomicU64,
+    /// Single-flight slot for in-flight reactive 401 refreshes keyed by the
+    /// `failed_generation` that triggered the refresh. Queued callers waiting
+    /// on the same rejected token share both success and failure results, while
+    /// the slot is cleared on completion (or cancellation) so a later
+    /// independent request can retry cleanly.
+    inflight_force_refresh: InFlightRefreshSlot,
     /// Effective trading account for this `Auth`. Initialized from
     /// `config.credentials.account_id` and updated on account switches so
     /// subsequent re-authentications preserve the selected account.
@@ -223,6 +232,7 @@ impl Auth {
             session: Arc::new(RwLock::new(None)),
             auth_lock: Arc::new(Mutex::new(())),
             session_generation: AtomicU64::new(0),
+            inflight_force_refresh: StdMutex::new(None),
             selected_account: Arc::new(StdMutex::new(initial_account)),
             rate_limiter,
             account_limiter: None,
@@ -752,34 +762,122 @@ impl Auth {
     /// Single-flight reactive refresh for callers whose request failed with
     /// `401` under `failed_generation`.
     ///
-    /// After acquiring `self.auth_lock`, if another task already replaced the
-    /// session (advancing `session_generation` past `failed_generation`) with a
-    /// fresh session, that session is returned immediately without issuing
-    /// another `POST /session` (and v2 account switch).
+    /// Concurrent callers that failed on the same `failed_generation` share a
+    /// single in-flight re-authentication (both success and failure), so a
+    /// failing login does not trigger a storm of retries from every queued
+    /// waiter. Once the in-flight attempt finishes (or is cancelled), the slot
+    /// is cleared so a subsequent independent request can retry cleanly.
     pub(crate) async fn force_refresh_if_unchanged(
         &self,
         failed_generation: u64,
     ) -> Result<Session, AppError> {
-        let _guard = self.auth_lock.lock().await;
-        {
-            let session = self.session.read().await;
-            let current_generation = self.session_generation.load(Ordering::Acquire);
-            if current_generation != failed_generation
-                && let Some(sess) = session.as_ref()
-            {
-                let margin = proactive_refresh_margin_secs(sess);
-                if !sess.needs_token_refresh(Some(margin)) {
-                    debug!(
-                        failed_generation,
-                        current_generation,
-                        "reusing session already refreshed by concurrent caller"
-                    );
-                    return Ok(sess.clone());
+        loop {
+            // Fast path: join an already in-flight refresh for the same
+            // `failed_generation`, or register ourselves as the leader.
+            let follower_rx = {
+                let slot = match self.inflight_force_refresh.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                if let Some((inflight_gen, rx)) = slot.as_ref()
+                    && *inflight_gen == failed_generation
+                {
+                    Some(rx.clone())
+                } else {
+                    None
+                }
+            };
+
+            if let Some(mut rx) = follower_rx {
+                match rx.wait_for(Option::is_some).await {
+                    Ok(val) => {
+                        return match val.clone() {
+                            Some(Ok(sess)) => Ok(sess),
+                            Some(Err(msg)) => Err(AppError::Auth(AuthError::Other(msg))),
+                            None => continue,
+                        };
+                    }
+                    // Leader was cancelled before publishing a result; re-enter
+                    // the loop so a surviving waiter can take over cleanly.
+                    Err(_) => continue,
                 }
             }
+
+            let tx_opt = {
+                let mut slot = match self.inflight_force_refresh.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                if let Some((inflight_gen, _)) = slot.as_ref()
+                    && *inflight_gen == failed_generation
+                {
+                    None
+                } else {
+                    let (tx, rx) = watch::channel(None);
+                    *slot = Some((failed_generation, rx));
+                    Some(tx)
+                }
+            };
+
+            let Some(tx) = tx_opt else {
+                continue;
+            };
+
+            struct ClearInFlightOnDrop<'a> {
+                slot: &'a InFlightRefreshSlot,
+                failed_generation: u64,
+            }
+            impl Drop for ClearInFlightOnDrop<'_> {
+                fn drop(&mut self) {
+                    let mut guard = match self.slot.lock() {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    if guard
+                        .as_ref()
+                        .is_some_and(|(g, _)| *g == self.failed_generation)
+                    {
+                        *guard = None;
+                    }
+                }
+            }
+            let _clear_guard = ClearInFlightOnDrop {
+                slot: &self.inflight_force_refresh,
+                failed_generation,
+            };
+
+            let _guard = self.auth_lock.lock().await;
+            {
+                let session = self.session.read().await;
+                let current_generation = self.session_generation.load(Ordering::Acquire);
+                if current_generation != failed_generation
+                    && let Some(sess) = session.as_ref()
+                {
+                    let margin = proactive_refresh_margin_secs(sess);
+                    if !sess.needs_token_refresh(Some(margin)) {
+                        debug!(
+                            failed_generation,
+                            current_generation,
+                            "reusing session already refreshed by concurrent caller"
+                        );
+                        let _ = tx.send(Some(Ok(sess.clone())));
+                        return Ok(sess.clone());
+                    }
+                }
+            }
+
+            debug!("forcing re-authentication, ignoring local expiry");
+            let res = self.login_locked().await.map(|(sess, _)| sess);
+            match &res {
+                Ok(sess) => {
+                    let _ = tx.send(Some(Ok(sess.clone())));
+                }
+                Err(err) => {
+                    let _ = tx.send(Some(Err(err.to_string())));
+                }
+            }
+            return res;
         }
-        debug!("forcing re-authentication, ignoring local expiry");
-        self.login_locked().await.map(|(sess, _)| sess)
     }
 
     /// Switches to a different trading account
@@ -828,9 +926,22 @@ impl Auth {
             return Ok(current_session);
         }
 
-        let new_session = self
+        let new_session = match self
             .perform_switch_account(&current_session, account_id, default_account)
-            .await?;
+            .await
+        {
+            Ok(sess) => sess,
+            Err(e) => {
+                // If IG accepted PUT /session but returned an incomplete
+                // response (or the switch failed mid-flight), clear the cached
+                // session so the next operation forces a fresh login rather
+                // than reusing a potentially invalidated token.
+                let mut session = self.session.write().await;
+                *session = None;
+                self.session_generation.fetch_add(1, Ordering::AcqRel);
+                return Err(e);
+            }
+        };
 
         {
             let mut session = self.session.write().await;

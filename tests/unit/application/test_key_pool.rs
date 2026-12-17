@@ -2471,3 +2471,122 @@ async fn test_concurrent_401_forced_refreshes_collapse_into_single_login() {
         "concurrent 401s on the same session must collapse into a single forced refresh"
     );
 }
+
+/// Regression for #127: simultaneous 401 responses followed by a failed login
+/// must share the single failed login across all queued callers (only ONE
+/// failed login attempt), while allowing a later independent call to retry.
+#[tokio::test]
+async fn test_concurrent_401_failed_login_shares_failure_and_allows_later_retry() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wiremock::matchers::header;
+
+    let server = MockServer::start().await;
+    let login_count = Arc::new(AtomicUsize::new(0));
+
+    struct FlakyLogin {
+        count: Arc<AtomicUsize>,
+    }
+    impl wiremock::Respond for FlakyLogin {
+        fn respond(&self, _request: &wiremock::Request) -> ResponseTemplate {
+            let n = self.count.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 2 {
+                // Second login (during concurrent 401 wave) fails with 400
+                // (non-retryable) after a small delay so all waiters join.
+                return ResponseTemplate::new(400)
+                    .set_delay(Duration::from_millis(80))
+                    .set_body_json(serde_json::json!({
+                        "errorCode": "error.security.invalid-details"
+                    }));
+            }
+            ResponseTemplate::new(200)
+                .insert_header("CST", format!("CST-{n}"))
+                .insert_header("X-SECURITY-TOKEN", format!("XST-{n}"))
+                .set_body_json(serde_json::json!({
+                    "accountType": "CFD",
+                    "accountInfo": {
+                        "balance": 0.0,
+                        "deposit": 0.0,
+                        "profitLoss": 0.0,
+                        "available": 0.0
+                    },
+                    "currencyIsoCode": "EUR",
+                    "currencySymbol": "€",
+                    "currentAccountId": "ACC-A",
+                    "lightstreamerEndpoint": "https://ls.example.invalid",
+                    "accounts": [
+                        {"accountId": "ACC-A", "accountName": "A", "preferred": true, "accountType": "CFD"}
+                    ],
+                    "clientId": "CLIENT",
+                    "timezoneOffset": 0,
+                    "hasActiveDemoAccounts": true,
+                    "hasActiveLiveAccounts": false,
+                    "trailingStopsEnabled": false,
+                    "reroutingEnvironment": null,
+                    "dealingEnabled": true
+                }))
+        }
+    }
+
+    Mock::given(method("POST"))
+        .and(path("/session"))
+        .respond_with(FlakyLogin {
+            count: Arc::clone(&login_count),
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/positions"))
+        .and(header("X-SECURITY-TOKEN", "XST-1"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+            "errorCode": "error.security.client-token-invalid"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/positions"))
+        .and(header("X-SECURITY-TOKEN", "XST-3"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
+        .mount(&server)
+        .await;
+
+    let mut cfg = pool_config_burst(&server.uri(), "key-v2-fail-share", 50, 1, 50);
+    cfg.api_version = Some(2);
+    cfg.credentials.account_id = "ACC-A".to_string();
+    let client = Arc::new(HttpClient::new_lazy(cfg).expect("client builds"));
+
+    // Login #1 succeeds with XST-1.
+    let sess = client.get_session().await.expect("initial login");
+    assert_eq!(sess.x_security_token.as_deref(), Some("XST-1"));
+    assert_eq!(login_count.load(Ordering::SeqCst), 1);
+
+    // 5 concurrent 401s hit login #2 (which fails). All 5 must fail and share
+    // that single failed login (total logins == 2, not 6).
+    let mut handles = Vec::new();
+    for _ in 0..5 {
+        let c = Arc::clone(&client);
+        handles.push(tokio::spawn(async move {
+            c.get::<Dummy>("/positions", Some(2)).await
+        }));
+    }
+    for h in handles {
+        assert!(
+            h.await.expect("task joined").is_err(),
+            "all concurrent waiters must observe the shared login failure"
+        );
+    }
+    assert_eq!(
+        login_count.load(Ordering::SeqCst),
+        2,
+        "queued callers must share the failed login rather than issuing repeated logins"
+    );
+
+    // A later independent request must be allowed to retry cleanly (login #3 -> XST-3).
+    let later = client.get::<Dummy>("/positions", Some(2)).await;
+    assert!(
+        later.is_ok(),
+        "later independent retry must succeed after previous in-flight failure cleared: {later:?}"
+    );
+    assert_eq!(login_count.load(Ordering::SeqCst), 3);
+}
