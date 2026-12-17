@@ -175,7 +175,40 @@ pub struct StorageStats {
     pub total_processed: usize,
 }
 
-/// Store historical prices in PostgreSQL with UPSERT logic
+/// Maximum number of historical price rows sent per `UNNEST` batch statement.
+const HISTORICAL_PRICE_BATCH_SIZE: usize = 500;
+
+/// Deduplicates a slice of `(snapshot_time, &HistoricalPrice)` keeping the last
+/// occurrence for each `snapshot_time` (matching sequential upsert semantics)
+/// and returning `(deduped_rows, duplicate_count)`.
+#[must_use]
+fn dedupe_price_batch<'a>(
+    batch: &[(DateTime<Utc>, &'a HistoricalPrice)],
+) -> (Vec<(DateTime<Utc>, &'a HistoricalPrice)>, usize) {
+    let mut last_index: std::collections::HashMap<DateTime<Utc>, usize> =
+        std::collections::HashMap::with_capacity(batch.len());
+    for (idx, (ts, _)) in batch.iter().enumerate() {
+        last_index.insert(*ts, idx);
+    }
+    let mut deduped = Vec::with_capacity(last_index.len());
+    for (idx, item) in batch.iter().enumerate() {
+        if last_index.get(&item.0).copied() == Some(idx) {
+            deduped.push(*item);
+        }
+    }
+    let duplicates = batch.len().saturating_sub(deduped.len());
+    (deduped, duplicates)
+}
+
+/// Store historical prices in PostgreSQL with batched `UNNEST` UPSERT logic.
+///
+/// Valid prices are written in bounded batches inside a single transaction,
+/// preserving `StorageStats` counts (including duplicates within and across
+/// batches) and full transactional rollback on failure.
+///
+/// # Errors
+/// Returns [`sqlx::Error`] when beginning the transaction, upserting a batch,
+/// or committing fails.
 pub async fn store_historical_prices(
     pool: &PgPool,
     epic: &str,
@@ -191,18 +224,16 @@ pub async fn store_historical_prices(
         epic
     );
 
+    let mut valid_rows: Vec<(DateTime<Utc>, &HistoricalPrice)> = Vec::with_capacity(prices.len());
     for (i, price) in prices.iter().enumerate() {
         stats.total_processed += 1;
 
-        // Parse snapshot time. Prefer the UTC value IG provides in
-        // `snapshotTimeUTC`; the plain `snapshotTime` is in the account's
-        // timezone, so storing it would shift every row by the account offset.
         let raw_snapshot_time = price
             .snapshot_time_utc
             .as_deref()
             .unwrap_or(&price.snapshot_time);
-        let snapshot_time = match parse_snapshot_time(raw_snapshot_time) {
-            Ok(time) => time,
+        match parse_snapshot_time(raw_snapshot_time) {
+            Ok(time) => valid_rows.push((time, price)),
             Err(e) => {
                 warn!(
                     "⚠️  Skipping record {}: Invalid timestamp '{}': {}",
@@ -211,17 +242,52 @@ pub async fn store_historical_prices(
                     e
                 );
                 stats.skipped += 1;
-                continue;
             }
-        };
+        }
+    }
 
-        // Use UPSERT (INSERT ... ON CONFLICT ... DO UPDATE) and classify the
-        // outcome from the SAME statement via `RETURNING (xmax = 0)`:
-        // `xmax = 0` on the returned tuple means a fresh insert, while a
-        // non-zero `xmax` means the conflicting row was updated. This avoids a
-        // second round trip and is correct for same-batch duplicates (the older
-        // `created_at = updated_at` heuristic double-counted them as inserts).
-        let row = sqlx::query(
+    for (batch_idx, chunk) in valid_rows.chunks(HISTORICAL_PRICE_BATCH_SIZE).enumerate() {
+        let (deduped, in_batch_dups) = dedupe_price_batch(chunk);
+        stats.updated += in_batch_dups;
+
+        let len = deduped.len();
+        let mut epics = Vec::with_capacity(len);
+        let mut resolutions = Vec::with_capacity(len);
+        let mut snapshot_times = Vec::with_capacity(len);
+        let mut open_bids = Vec::with_capacity(len);
+        let mut open_asks = Vec::with_capacity(len);
+        let mut open_lasts = Vec::with_capacity(len);
+        let mut high_bids = Vec::with_capacity(len);
+        let mut high_asks = Vec::with_capacity(len);
+        let mut high_lasts = Vec::with_capacity(len);
+        let mut low_bids = Vec::with_capacity(len);
+        let mut low_asks = Vec::with_capacity(len);
+        let mut low_lasts = Vec::with_capacity(len);
+        let mut close_bids = Vec::with_capacity(len);
+        let mut close_asks = Vec::with_capacity(len);
+        let mut close_lasts = Vec::with_capacity(len);
+        let mut volumes = Vec::with_capacity(len);
+
+        for (ts, price) in &deduped {
+            epics.push(epic.to_owned());
+            resolutions.push(resolution.to_owned());
+            snapshot_times.push(*ts);
+            open_bids.push(price.open_price.bid);
+            open_asks.push(price.open_price.ask);
+            open_lasts.push(price.open_price.last_traded);
+            high_bids.push(price.high_price.bid);
+            high_asks.push(price.high_price.ask);
+            high_lasts.push(price.high_price.last_traded);
+            low_bids.push(price.low_price.bid);
+            low_asks.push(price.low_price.ask);
+            low_lasts.push(price.low_price.last_traded);
+            close_bids.push(price.close_price.bid);
+            close_asks.push(price.close_price.ask);
+            close_lasts.push(price.close_price.last_traded);
+            volumes.push(price.last_traded_volume);
+        }
+
+        let rows = sqlx::query(
             r#"
             INSERT INTO historical_prices (
                 epic, resolution, snapshot_time,
@@ -230,7 +296,15 @@ pub async fn store_historical_prices(
                 low_bid, low_ask, low_last_traded,
                 close_bid, close_ask, close_last_traded,
                 last_traded_volume
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+            )
+            SELECT * FROM UNNEST(
+                $1::text[], $2::text[], $3::timestamptz[],
+                $4::float8[], $5::float8[], $6::float8[],
+                $7::float8[], $8::float8[], $9::float8[],
+                $10::float8[], $11::float8[], $12::float8[],
+                $13::float8[], $14::float8[], $15::float8[],
+                $16::int8[]
+            )
             ON CONFLICT (epic, resolution, snapshot_time)
             DO UPDATE SET
                 open_bid = EXCLUDED.open_bid,
@@ -250,37 +324,38 @@ pub async fn store_historical_prices(
             RETURNING (xmax = 0) AS inserted
             "#,
         )
-        .bind(epic)
-        .bind(resolution)
-        .bind(snapshot_time)
-        .bind(price.open_price.bid)
-        .bind(price.open_price.ask)
-        .bind(price.open_price.last_traded)
-        .bind(price.high_price.bid)
-        .bind(price.high_price.ask)
-        .bind(price.high_price.last_traded)
-        .bind(price.low_price.bid)
-        .bind(price.low_price.ask)
-        .bind(price.low_price.last_traded)
-        .bind(price.close_price.bid)
-        .bind(price.close_price.ask)
-        .bind(price.close_price.last_traded)
-        .bind(price.last_traded_volume)
-        .fetch_one(&mut *tx)
+        .bind(epics)
+        .bind(resolutions)
+        .bind(snapshot_times)
+        .bind(open_bids)
+        .bind(open_asks)
+        .bind(open_lasts)
+        .bind(high_bids)
+        .bind(high_asks)
+        .bind(high_lasts)
+        .bind(low_bids)
+        .bind(low_asks)
+        .bind(low_lasts)
+        .bind(close_bids)
+        .bind(close_asks)
+        .bind(close_lasts)
+        .bind(volumes)
+        .fetch_all(&mut *tx)
         .await?;
 
-        // `DO UPDATE` always returns exactly one row, so classification is
-        // unambiguous.
-        if row.get::<bool, _>("inserted") {
-            stats.inserted += 1;
-        } else {
-            stats.updated += 1;
+        for row in rows {
+            if row.get::<bool, _>("inserted") {
+                stats.inserted += 1;
+            } else {
+                stats.updated += 1;
+            }
         }
 
-        // Log progress every 100 records
-        if (i + 1) % 100 == 0 {
-            info!("  Processed {}/{} records...", i + 1, prices.len());
-        }
+        info!(
+            batch = batch_idx + 1,
+            batch_rows = len,
+            "upserted historical price batch"
+        );
     }
 
     tx.commit().await?;

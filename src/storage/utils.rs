@@ -1,11 +1,21 @@
 use crate::error::AppError;
+use crate::presentation::account::AccountTransaction;
 use crate::presentation::transaction::StoreTransaction;
 use crate::storage::config::DatabaseConfig;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json;
 use sqlx::{Executor, PgPool};
-use tracing::info;
+use tracing::{info, warn};
+
+/// Re-parses a legacy `ig_options.raw` JSON payload through
+/// [`AccountTransaction`] and [`StoreTransaction::try_from`] so backfills
+/// recover the true native `amount`, `currency`, `pnl_eur`, and `is_fee`
+/// (instead of copying legacy `0.0` values produced for `£` / `€` amounts).
+fn parse_legacy_transaction_raw(raw: &str) -> Result<StoreTransaction, AppError> {
+    let account_tx: AccountTransaction = serde_json::from_str(raw)?;
+    StoreTransaction::try_from(account_tx)
+}
 
 /// Initializes the `ig_options` table used by [`store_transactions`].
 ///
@@ -35,7 +45,9 @@ pub async fn initialize_ig_options_table(pool: &PgPool) -> Result<(), AppError> 
             option_type TEXT,
             expiry DATE,
             transaction_type TEXT NOT NULL,
-            pnl_eur DOUBLE PRECISION NOT NULL,
+            amount DOUBLE PRECISION,
+            currency TEXT,
+            pnl_eur DOUBLE PRECISION,
             is_fee BOOLEAN NOT NULL,
             raw TEXT NOT NULL,
             raw_hash TEXT NOT NULL UNIQUE,
@@ -45,6 +57,62 @@ pub async fn initialize_ig_options_table(pool: &PgPool) -> Result<(), AppError> 
     )
     .execute(pool)
     .await?;
+
+    // Idempotent migration for existing `ig_options` tables where `pnl_eur`
+    // was `NOT NULL` and `amount`/`currency` did not exist yet.
+    sqlx::query("ALTER TABLE ig_options ALTER COLUMN pnl_eur DROP NOT NULL")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE ig_options ADD COLUMN IF NOT EXISTS amount DOUBLE PRECISION")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE ig_options ADD COLUMN IF NOT EXISTS currency TEXT")
+        .execute(pool)
+        .await?;
+
+    // Backfill legacy rows in Rust by re-parsing `raw` into `AccountTransaction`
+    // and running `StoreTransaction::try_from`, updating `amount`, `currency`,
+    // `pnl_eur`, and `is_fee` together. This repairs rows where the legacy
+    // parser could not read `£`/`€` amounts and stored `pnl_eur = 0.0` with
+    // `is_fee = true`. Rows whose `raw` cannot be parsed keep their NULLs and
+    // are logged rather than aborting initialization.
+    let legacy_rows: Vec<(i64, String)> =
+        sqlx::query_as("SELECT id, raw FROM ig_options WHERE amount IS NULL OR currency IS NULL")
+            .fetch_all(pool)
+            .await?;
+
+    if !legacy_rows.is_empty() {
+        let mut tx = pool.begin().await?;
+        for (id, raw) in legacy_rows {
+            match parse_legacy_transaction_raw(&raw) {
+                Ok(parsed) => {
+                    tx.execute(
+                        sqlx::query(
+                            r#"
+                            UPDATE ig_options
+                            SET amount = $1, currency = $2, pnl_eur = $3, is_fee = $4
+                            WHERE id = $5
+                            "#,
+                        )
+                        .bind(parsed.amount)
+                        .bind(&parsed.currency)
+                        .bind(parsed.pnl_eur)
+                        .bind(parsed.is_fee)
+                        .bind(id),
+                    )
+                    .await?;
+                }
+                Err(err) => {
+                    warn!(
+                        id,
+                        error = %err,
+                        "skipping legacy ig_options row backfill; raw payload could not be parsed"
+                    );
+                }
+            }
+        }
+        tx.commit().await?;
+    }
 
     sqlx::query("CREATE INDEX IF NOT EXISTS idx_ig_options_reference ON ig_options(reference)")
         .execute(pool)
@@ -78,7 +146,7 @@ pub async fn store_transactions(
 
     for t in txs {
         // `raw_hash` is derived from the raw JSON via Postgres' built-in
-        // `md5()` on the bound `$10` value (no string interpolation), giving a
+        // `md5()` on the bound `$12` value (no string interpolation), giving a
         // deterministic dedup key without an extra dependency.
         let result = tx
             .execute(
@@ -86,10 +154,10 @@ pub async fn store_transactions(
                     r#"
                     INSERT INTO ig_options (
                         reference, deal_date, underlying, strike,
-                        option_type, expiry, transaction_type, pnl_eur, is_fee, raw,
-                        raw_hash
+                        option_type, expiry, transaction_type, amount, currency,
+                        pnl_eur, is_fee, raw, raw_hash
                     )
-                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10, md5($10))
+                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12, md5($12))
                     ON CONFLICT (raw_hash) DO NOTHING
                     "#,
                 )
@@ -100,6 +168,8 @@ pub async fn store_transactions(
                 .bind(&t.option_type)
                 .bind(t.expiry)
                 .bind(&t.transaction_type)
+                .bind(t.amount)
+                .bind(&t.currency)
                 .bind(t.pnl_eur)
                 .bind(t.is_fee)
                 .bind(&t.raw_json),
@@ -349,5 +419,31 @@ mod tests {
         };
         assert_eq!(config.url, "postgres://localhost/test");
         assert_eq!(config.max_connections, 5);
+    }
+
+    #[test]
+    fn test_parse_legacy_transaction_raw_repairs_gbp_withdrawal() {
+        let raw_gbp = serde_json::json!({
+            "date": "2024-01-15",
+            "dateUtc": "2024-01-15T10:30:00",
+            "openDateUtc": "2024-01-15T10:30:00",
+            "instrumentName": "Withdrawal",
+            "period": "-",
+            "profitAndLoss": "£-500.00",
+            "transactionType": "WITH",
+            "reference": "LEGACY-GBP-1",
+            "openLevel": "0",
+            "closeLevel": "0",
+            "size": "0",
+            "currency": "GBP",
+            "cashTransaction": true
+        })
+        .to_string();
+
+        let parsed = parse_legacy_transaction_raw(&raw_gbp).expect("legacy GBP payload parses");
+        assert_eq!(parsed.amount, -500.0);
+        assert_eq!(parsed.currency, "GBP");
+        assert_eq!(parsed.pnl_eur, None);
+        assert!(!parsed.is_fee);
     }
 }

@@ -18,6 +18,23 @@
   RFC-3986 percent-encoded, and `.` / `..` path segments are rejected with
   `AppError::InvalidInput` before dispatch (#139).
 
+### Changed (breaking)
+
+- `StoreTransaction` now implements `TryFrom<AccountTransaction>` (instead of
+  infallible `From<AccountTransaction>`), returning `AppError::InvalidInput` on
+  unparseable amounts or dates (#132).
+- `StoreTransaction` adds native `amount: f64` and `currency: String` fields
+  and changes `pnl_eur` from `f64` to `Option<f64>` (`Some(amount)` only for
+  EUR transactions, `None` for non-EUR currencies such as GBP) (#132).
+  - **Upgrade notes**: Replace `StoreTransaction::from(tx)` with
+    `StoreTransaction::try_from(tx)?`, read `tx.amount` / `tx.currency` for
+    native amounts, and handle `tx.pnl_eur` as `Option<f64>`. Existing
+    `ig_options` tables are migrated automatically by
+    `initialize_ig_options_table` (`pnl_eur` made nullable, `amount` and
+    `currency` columns added, and legacy rows backfilled from `raw` with
+    `pnl_eur` cleared for non-EUR currencies; if any rows had non-JSON `raw`
+    payloads or corrupted legacy values, delete and re-import them).
+
 ### Fixed
 
 - Serialize per-key login, proactive refresh, and reactive 401 forced refresh
@@ -31,6 +48,15 @@
 - Revoke every warmed API key slot in `HttpClient::logout()` without logging
   into cold slots, always clearing local sessions even when a revocation fails
   (#140).
+- Key `market_hierarchy_nodes` by `(exchange, id)` and `market_instruments` by
+  `(exchange, epic)` with idempotent legacy migration (including repair of
+  cross-exchange node references) so IG EU and IG UK catalogs coexist cleanly
+  in one PostgreSQL database (#129).
+- Prefer explicit UTC market timestamps (`updateTimeUTC`) and reject ambiguous
+  local `updateTime` values when persisting market instruments instead of
+  interpreting them in the local machine timezone (#130).
+- Batch `HistoricalPricesDatabaseService::store_prices` using PostgreSQL
+  `UNNEST` in chunks of 500 with intra-batch deduplication (#141).
 
 ## [0.21.3] - 2026-12-04
 
