@@ -60,6 +60,30 @@ pub async fn initialize_ig_options_table(pool: &PgPool) -> Result<(), AppError> 
         .execute(pool)
         .await?;
 
+    // Backfill legacy rows from the stored `raw` JSON payload: populate
+    // `currency` and `amount` (preserving the previously parsed numeric value)
+    // and clear `pnl_eur` for non-EUR currencies so pounds/dollars are no
+    // longer reported as euros.
+    sqlx::query(
+        r#"
+        UPDATE ig_options
+        SET
+            currency = COALESCE(currency, NULLIF(TRIM(raw::jsonb ->> 'currency'), '')),
+            amount = COALESCE(amount, pnl_eur),
+            pnl_eur = CASE
+                WHEN UPPER(COALESCE(currency, NULLIF(TRIM(raw::jsonb ->> 'currency'), ''))) IN ('EUR', 'E', '€')
+                    THEN COALESCE(pnl_eur, amount)
+                WHEN COALESCE(currency, NULLIF(TRIM(raw::jsonb ->> 'currency'), '')) IS NOT NULL
+                    THEN NULL
+                ELSE pnl_eur
+            END
+        WHERE (currency IS NULL OR amount IS NULL)
+          AND raw LIKE '{%'
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
     sqlx::query("CREATE INDEX IF NOT EXISTS idx_ig_options_reference ON ig_options(reference)")
         .execute(pool)
         .await?;

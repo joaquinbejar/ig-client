@@ -31,7 +31,9 @@
     native amounts, and handle `tx.pnl_eur` as `Option<f64>`. Existing
     `ig_options` tables are migrated automatically by
     `initialize_ig_options_table` (`pnl_eur` made nullable, `amount` and
-    `currency` columns added).
+    `currency` columns added, and legacy rows backfilled from `raw` with
+    `pnl_eur` cleared for non-EUR currencies; if any rows had non-JSON `raw`
+    payloads or corrupted legacy values, delete and re-import them).
 
 ### Fixed
 
