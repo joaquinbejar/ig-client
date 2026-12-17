@@ -30,6 +30,35 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 type StartingCancelSlot = Arc<StdMutex<Option<(u64, Arc<Notify>)>>>;
 
+/// Outcome reported by the background streaming task once it has finished
+/// closing its Lightstreamer session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ShutdownOutcome {
+    /// Transport closed cleanly.
+    Clean,
+    /// Transport returned an error during `disconnect()`.
+    Failed(String),
+}
+
+/// Drop guard that releases an in-flight startup reservation only if the slot
+/// still holds the same generation.
+struct StartingReservation {
+    slot: StartingCancelSlot,
+    generation: u64,
+}
+
+impl Drop for StartingReservation {
+    fn drop(&mut self) {
+        let mut guard = match self.slot.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if guard.as_ref().is_some_and(|(g, _)| *g == self.generation) {
+            *guard = None;
+        }
+    }
+}
+
 /// Dynamic market streamer with thread-safe subscription management.
 ///
 /// This struct wraps a `StreamerClient` and provides methods to dynamically
@@ -90,11 +119,12 @@ pub struct DynamicMarketStreamer {
     is_connected: Arc<RwLock<bool>>,
     /// Shutdown signal for current connection
     shutdown_signal: Arc<RwLock<Option<Arc<Notify>>>>,
-    /// Completion handshake for the current connection task: flips to `true`
-    /// once the task has closed its Lightstreamer session and is about to exit.
-    /// Using a `watch` channel allows any number of concurrent waiters to
-    /// observe completion reliably.
-    stopped_signal: Arc<RwLock<Option<watch::Receiver<bool>>>>,
+    /// Completion handshake for the current connection task: flips to `Some`
+    /// once the task has closed its Lightstreamer session and is about to exit,
+    /// carrying whether the transport close succeeded. Using a `watch` channel
+    /// allows waiting on a clone so cancelling a `disconnect()` future never
+    /// loses the ability to confirm teardown.
+    stopped_signal: Arc<RwLock<Option<watch::Receiver<Option<ShutdownOutcome>>>>>,
     /// Serializes state transitions (`start`, `reconnect`, `disconnect`) across
     /// all clones without being held across network login/subscription I/O.
     lifecycle_lock: Arc<Mutex<()>>,
@@ -346,16 +376,27 @@ impl DynamicMarketStreamer {
             if let Some(signal) = shutdown_lock.take() {
                 signal.notify_one();
             }
-            let mut stopped_lock = self.stopped_signal.write().await;
-            stopped_lock.take()
+            self.stopped_signal.read().await.clone()
         };
 
         *self.is_connected.write().await = false;
 
         if let Some(mut stopped) = stopped {
-            match tokio::time::timeout(SHUTDOWN_GRACE, stopped.wait_for(|&done| done)).await {
-                Ok(Ok(_)) => {}
+            let wait_result =
+                tokio::time::timeout(SHUTDOWN_GRACE, stopped.wait_for(|done| done.is_some()))
+                    .await
+                    .map(|inner| inner.map(|outcome_ref| outcome_ref.clone()));
+            match wait_result {
+                Ok(Ok(outcome)) => {
+                    *self.stopped_signal.write().await = None;
+                    if let Some(ShutdownOutcome::Failed(msg)) = outcome {
+                        return Err(AppError::WebSocketError(format!(
+                            "previous streaming connection failed to close cleanly: {msg}"
+                        )));
+                    }
+                }
                 Ok(Err(_)) => {
+                    *self.stopped_signal.write().await = None;
                     warn!("previous streaming connection task exited without confirming shutdown");
                     return Err(AppError::WebSocketError(
                         "previous streaming connection exited without confirming shutdown"
@@ -410,22 +451,6 @@ impl DynamicMarketStreamer {
     /// and reconciles any EPIC mutations that arrived during setup before
     /// publishing the live session.
     async fn start_internal(&self, mut expected_generation: Option<u64>) -> Result<(), AppError> {
-        struct StartingReservation {
-            slot: StartingCancelSlot,
-            generation: u64,
-        }
-        impl Drop for StartingReservation {
-            fn drop(&mut self) {
-                let mut guard = match self.slot.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
-                if guard.as_ref().is_some_and(|(g, _)| *g == self.generation) {
-                    *guard = None;
-                }
-            }
-        }
-
         loop {
             let (epics, my_generation, cancel, _reservation) = {
                 let _lifecycle = self.lifecycle_lock.lock().await;
@@ -511,52 +536,52 @@ impl DynamicMarketStreamer {
                     debug!("startup superseded before publish; discarding session");
                     PublishDecision::Discard(new_client, receiver)
                 } else {
-                    // Mark as connected BEFORE reading `self.epics` so any
-                    // concurrent `add`/`remove`/`clear` that lands after this
-                    // read observes `is_connected == true` and queues on
-                    // `lifecycle_lock` for a reconnect instead of being missed.
-                    // Reset to `false` if we discard or retry.
-                    *self.is_connected.write().await = true;
-
-                    let current_epics: HashSet<String> = self.epics.read().await.clone();
+                    // Hold `epics` read guard while acquiring the remaining
+                    // state guards so no concurrent `add`/`remove`/`clear` can
+                    // slip in and no `.await` occurs after setting
+                    // `is_connected = true`.
+                    let current_epics = self.epics.read().await;
                     if current_epics.is_empty() {
-                        *self.is_connected.write().await = false;
                         debug!("EPIC set emptied during startup; discarding session");
                         PublishDecision::Discard(new_client, receiver)
-                    } else if current_epics != subscribed_set {
-                        *self.is_connected.write().await = false;
+                    } else if *current_epics != subscribed_set {
                         debug!("EPIC set changed during startup; reconciling with updated list");
                         PublishDecision::Retry(new_client, receiver)
                     } else {
+                        let mut is_connected_guard = self.is_connected.write().await;
+                        let price_tx_guard = self.price_tx.read().await;
+                        let mut shutdown_guard = self.shutdown_signal.write().await;
+                        let mut stopped_guard = self.stopped_signal.write().await;
+
+                        // No `.await` points remain before publication finishes.
+                        *is_connected_guard = true;
+
                         let mut receiver = receiver;
                         // Forward updates to the main channel. Guarded by
                         // generation so a superseded forwarder can never emit
                         // duplicate ticks.
-                        let forwarder = {
-                            let price_tx = self.price_tx.read().await;
-                            let gen_ref = Arc::clone(&self.generation);
-                            price_tx.as_ref().map(|tx| {
-                                let tx = tx.clone();
-                                tokio::spawn(async move {
-                                    while let Some(price_data) = receiver.recv().await {
-                                        if gen_ref.load(Ordering::SeqCst) != my_generation {
-                                            break;
-                                        }
-                                        if tx.send(price_data).is_err() {
-                                            warn!("Failed to send price update: receiver dropped");
-                                            break;
-                                        }
+                        let gen_ref = Arc::clone(&self.generation);
+                        let forwarder = price_tx_guard.as_ref().map(|tx| {
+                            let tx = tx.clone();
+                            tokio::spawn(async move {
+                                while let Some(price_data) = receiver.recv().await {
+                                    if gen_ref.load(Ordering::SeqCst) != my_generation {
+                                        break;
                                     }
-                                    debug!("Subscription forwarding task ended");
-                                })
+                                    if tx.send(price_data).is_err() {
+                                        warn!("Failed to send price update: receiver dropped");
+                                        break;
+                                    }
+                                }
+                                debug!("Subscription forwarding task ended");
                             })
-                        };
+                        });
 
                         // Create new shutdown signal and its completion handshake
                         let signal = Arc::new(Notify::new());
-                        let (stopped_tx, stopped_rx) = tokio::sync::watch::channel(false);
-                        *self.shutdown_signal.write().await = Some(Arc::clone(&signal));
-                        *self.stopped_signal.write().await = Some(stopped_rx);
+                        let (stopped_tx, stopped_rx) = tokio::sync::watch::channel(None);
+                        *shutdown_guard = Some(Arc::clone(&signal));
+                        *stopped_guard = Some(stopped_rx);
 
                         // Spawn connection task in background
                         let is_connected = Arc::clone(&self.is_connected);
@@ -564,12 +589,16 @@ impl DynamicMarketStreamer {
 
                         tokio::spawn(async move {
                             let mut c = new_client;
-                            let result = {
+                            let (result, close_outcome) = {
                                 let r = c.connect(Some(signal)).await;
-                                if let Err(e) = c.disconnect().await {
-                                    tracing::error!("Error closing streamer session: {}", e);
-                                }
-                                r
+                                let close_outcome = match c.disconnect().await {
+                                    Ok(()) => ShutdownOutcome::Clean,
+                                    Err(e) => {
+                                        tracing::error!("Error closing streamer session: {}", e);
+                                        ShutdownOutcome::Failed(e.to_string())
+                                    }
+                                };
+                                (r, close_outcome)
                             };
 
                             if generation.load(Ordering::SeqCst) == my_generation {
@@ -587,7 +616,7 @@ impl DynamicMarketStreamer {
                                 warn!(error = %e, "price forwarding task did not exit cleanly");
                             }
 
-                            let _ = stopped_tx.send(true);
+                            let _ = stopped_tx.send(Some(close_outcome));
                         });
 
                         info!("Connection task started in background");
@@ -714,7 +743,9 @@ impl Clone for DynamicMarketStreamer {
 
 #[cfg(test)]
 mod tests {
-    use super::DynamicMarketStreamer;
+    use super::{
+        DynamicMarketStreamer, ShutdownOutcome, StartingCancelSlot, StartingReservation, StdMutex,
+    };
     use std::collections::HashSet;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
@@ -999,7 +1030,7 @@ mod tests {
         let gen_before = streamer.generation.fetch_add(1, Ordering::SeqCst) + 1;
 
         let signal = Arc::new(Notify::new());
-        let (stopped_tx, stopped_rx) = tokio::sync::watch::channel(false);
+        let (stopped_tx, stopped_rx) = tokio::sync::watch::channel(None);
         *streamer.shutdown_signal.write().await = Some(Arc::clone(&signal));
         *streamer.stopped_signal.write().await = Some(stopped_rx);
 
@@ -1014,7 +1045,7 @@ mod tests {
         // signalled.
         let conn_task = tokio::spawn(async move {
             signal.notified().await;
-            let _ = stopped_tx.send(true);
+            let _ = stopped_tx.send(Some(ShutdownOutcome::Clean));
         });
 
         tokio::time::timeout(Duration::from_secs(2), streamer.disconnect())
@@ -1035,11 +1066,11 @@ mod tests {
         let gen_before = streamer.generation.fetch_add(1, Ordering::SeqCst) + 1;
 
         let signal = Arc::new(Notify::new());
-        let (stopped_tx, stopped_rx) = tokio::sync::watch::channel(false);
+        let (stopped_tx, stopped_rx) = tokio::sync::watch::channel(None);
         *streamer.shutdown_signal.write().await = Some(Arc::clone(&signal));
         *streamer.stopped_signal.write().await = Some(stopped_rx);
 
-        // Drop `stopped_tx` without sending `true` once shutdown is signalled.
+        // Drop `stopped_tx` without sending `Some(...)` once shutdown is signalled.
         let conn_task = tokio::spawn(async move {
             signal.notified().await;
             drop(stopped_tx);
@@ -1113,27 +1144,115 @@ mod tests {
         assert!(streamer.starting_cancel.lock().expect("lock").is_none());
     }
 
-    /// Regression for #135: cancelling/dropping a paused `start()` future must
-    /// release the `starting_cancel` reservation via its Drop guard so a later
-    /// `start()` is not permanently stuck as a duplicate no-op.
-    #[tokio::test]
-    async fn test_dropped_startup_future_releases_starting_reservation() {
-        let streamer = DynamicMarketStreamer::new(HashSet::new());
-        streamer.epics.write().await.insert(TEST_EPIC.to_string());
+    /// Regression for #135: dropping a `StartingReservation` clears the slot
+    /// when it still holds the matching generation and leaves a newer
+    /// generation untouched.
+    #[test]
+    fn test_starting_reservation_drop_clears_matching_generation_only() {
+        let slot: StartingCancelSlot = Arc::new(StdMutex::new(None));
 
-        // Hold `lifecycle_lock` briefly so the spawned `start()` blocks inside
-        // startup, or cancel a task holding the Drop reservation directly.
-        let mut clone = streamer.clone();
-        let guard = streamer.lifecycle_lock.lock().await;
-        let handle = tokio::spawn(async move { clone.start().await });
-        tokio::task::yield_now().await;
-        handle.abort();
-        let _ = handle.await;
-        drop(guard);
-
+        // Matching generation is cleared on drop.
+        *slot.lock().expect("lock") = Some((1, Arc::new(Notify::new())));
+        let reservation = StartingReservation {
+            slot: Arc::clone(&slot),
+            generation: 1,
+        };
+        drop(reservation);
         assert!(
-            streamer.starting_cancel.lock().expect("lock").is_none(),
-            "dropping a start() future must leave starting_cancel cleared"
+            slot.lock().expect("lock").is_none(),
+            "dropping a matching StartingReservation must clear the slot"
         );
+
+        // Newer generation in the slot stays intact when an older guard drops.
+        *slot.lock().expect("lock") = Some((2, Arc::new(Notify::new())));
+        let stale_reservation = StartingReservation {
+            slot: Arc::clone(&slot),
+            generation: 1,
+        };
+        drop(stale_reservation);
+        assert!(
+            slot.lock()
+                .expect("lock")
+                .as_ref()
+                .is_some_and(|(g, _)| *g == 2),
+            "dropping an older StartingReservation must not clear a newer generation"
+        );
+    }
+
+    /// Regression for #135: aborting a `disconnect()` future while teardown is
+    /// still paused keeps the completion receiver stored so a subsequent
+    /// `disconnect()` still waits for teardown to complete.
+    #[tokio::test]
+    async fn test_aborted_disconnect_preserves_teardown_wait_for_second_caller() {
+        let streamer = DynamicMarketStreamer::new(HashSet::new());
+        *streamer.is_connected.write().await = true;
+
+        let signal = Arc::new(Notify::new());
+        let release_teardown = Arc::new(Notify::new());
+        let (stopped_tx, stopped_rx) = tokio::sync::watch::channel(None);
+        *streamer.shutdown_signal.write().await = Some(Arc::clone(&signal));
+        *streamer.stopped_signal.write().await = Some(stopped_rx);
+
+        let release = Arc::clone(&release_teardown);
+        let teardown_task = tokio::spawn(async move {
+            signal.notified().await;
+            release.notified().await;
+            let _ = stopped_tx.send(Some(ShutdownOutcome::Clean));
+        });
+
+        // First disconnect is aborted while teardown is still paused.
+        let mut first = streamer.clone();
+        let h1 = tokio::spawn(async move { first.disconnect().await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        h1.abort();
+        let _ = h1.await;
+
+        // Second disconnect must still wait until teardown actually finishes.
+        let mut second = streamer.clone();
+        let mut h2 = tokio::spawn(async move { second.disconnect().await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut h2)
+                .await
+                .is_err(),
+            "second disconnect must wait while teardown is still paused"
+        );
+
+        release_teardown.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), h2)
+            .await
+            .expect("second disconnect completes once teardown finishes")
+            .expect("second disconnect task joined")
+            .expect("second disconnect succeeds");
+        assert!(streamer.stopped_signal.read().await.is_none());
+        teardown_task.await.expect("teardown task exited");
+    }
+
+    /// Regression for #135: a failed transport close surfaces an error to the
+    /// waiting `disconnect()` caller instead of silently succeeding.
+    #[tokio::test]
+    async fn test_disconnect_surfaces_failed_transport_close() {
+        let mut streamer = DynamicMarketStreamer::new(HashSet::new());
+        *streamer.is_connected.write().await = true;
+
+        let signal = Arc::new(Notify::new());
+        let (stopped_tx, stopped_rx) = tokio::sync::watch::channel(None);
+        *streamer.shutdown_signal.write().await = Some(Arc::clone(&signal));
+        *streamer.stopped_signal.write().await = Some(stopped_rx);
+
+        let conn_task = tokio::spawn(async move {
+            signal.notified().await;
+            let _ = stopped_tx.send(Some(ShutdownOutcome::Failed("transport reset".to_string())));
+        });
+
+        let err = streamer
+            .disconnect()
+            .await
+            .expect_err("failed transport close must return an error");
+        assert!(
+            matches!(err, crate::error::AppError::WebSocketError(ref msg) if msg.contains("transport reset")),
+            "expected WebSocketError with transport failure detail, got {err:?}"
+        );
+        assert!(streamer.stopped_signal.read().await.is_none());
+        conn_task.await.expect("mock connection task exited");
     }
 }
