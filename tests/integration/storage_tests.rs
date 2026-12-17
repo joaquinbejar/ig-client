@@ -794,7 +794,11 @@ async fn test_store_historical_prices_large_batch_with_intra_and_cross_batch_dup
         stats.inserted, 1_100,
         "must insert exactly 1,100 unique rows"
     );
-    assert_eq!(stats.skipped, 20, "must skip all 20 duplicates");
+    assert_eq!(
+        stats.updated, 20,
+        "must count all 20 intra- and cross-batch duplicates as updated"
+    );
+    assert_eq!(stats.skipped, 0, "must not skip valid timestamps");
 
     let count: i64 = sqlx::query("SELECT COUNT(*) AS n FROM historical_prices WHERE epic = $1")
         .bind(epic)
