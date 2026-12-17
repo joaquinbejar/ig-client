@@ -2703,8 +2703,12 @@ impl StreamerClient {
         self.session_events = None;
 
         if let Some(client) = self.client.take() {
-            client.disconnect().await?;
-            info!("Streaming session closed");
+            match client.disconnect().await {
+                Ok(()) | Err(lightstreamer_rs::Error::Disconnected) => {
+                    info!("Streaming session closed");
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
 
         Ok(())

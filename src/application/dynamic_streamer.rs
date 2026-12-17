@@ -351,11 +351,16 @@ impl DynamicMarketStreamer {
     /// or superseded startup cannot publish ticks or clobber state. Caller
     /// MUST hold `self.lifecycle_lock`.
     ///
+    /// Returns `(stopped_generation, close_error)` where `close_error` is
+    /// `Some(msg)` if the previous task finished but reported a transport close
+    /// error. Callers that are tearing down for a reconnect can log and
+    /// continue, while public `disconnect()` surfaces it as an error.
+    ///
     /// # Errors
     /// Returns [`AppError::WebSocketError`] if the active connection task drops
     /// its completion sender without confirming teardown or fails to confirm
     /// shutdown within [`SHUTDOWN_GRACE`].
-    async fn stop_active_locked(&self) -> Result<u64, AppError> {
+    async fn stop_active_locked(&self) -> Result<(u64, Option<String>), AppError> {
         // Invalidate the current generation first so any surviving forwarder
         // stops emitting ticks and any in-flight startup discards its session.
         let stopped_generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -381,6 +386,7 @@ impl DynamicMarketStreamer {
 
         *self.is_connected.write().await = false;
 
+        let mut close_error = None;
         if let Some(mut stopped) = stopped {
             let wait_result =
                 tokio::time::timeout(SHUTDOWN_GRACE, stopped.wait_for(|done| done.is_some()))
@@ -390,9 +396,7 @@ impl DynamicMarketStreamer {
                 Ok(Ok(outcome)) => {
                     *self.stopped_signal.write().await = None;
                     if let Some(ShutdownOutcome::Failed(msg)) = outcome {
-                        return Err(AppError::WebSocketError(format!(
-                            "previous streaming connection failed to close cleanly: {msg}"
-                        )));
+                        close_error = Some(msg);
                     }
                 }
                 Ok(Err(_)) => {
@@ -415,7 +419,7 @@ impl DynamicMarketStreamer {
                 }
             }
         }
-        Ok(stopped_generation)
+        Ok((stopped_generation, close_error))
     }
 
     /// Reconnects the streamer with the current list of EPICs.
@@ -431,10 +435,16 @@ impl DynamicMarketStreamer {
     async fn reconnect(&self) -> Result<(), AppError> {
         info!("Reconnecting with updated EPIC list...");
 
-        let stopped_generation = {
+        let (stopped_generation, close_error) = {
             let _lifecycle = self.lifecycle_lock.lock().await;
             self.stop_active_locked().await?
         };
+        if let Some(msg) = close_error {
+            warn!(
+                error = %msg,
+                "previous streaming connection reported close error; continuing reconnect"
+            );
+        }
 
         // Start new connection if EPICs remain, passing `stopped_generation` so
         // if another clone calls `disconnect()` in the gap after releasing
@@ -718,7 +728,12 @@ impl DynamicMarketStreamer {
     /// ```
     pub async fn disconnect(&mut self) -> Result<(), AppError> {
         let _lifecycle = self.lifecycle_lock.lock().await;
-        let _ = self.stop_active_locked().await?;
+        let (_, close_error) = self.stop_active_locked().await?;
+        if let Some(msg) = close_error {
+            return Err(AppError::WebSocketError(format!(
+                "previous streaming connection failed to close cleanly: {msg}"
+            )));
+        }
         info!("Disconnected from Lightstreamer server");
         Ok(())
     }
@@ -1121,7 +1136,7 @@ mod tests {
         let streamer = DynamicMarketStreamer::new(HashSet::new());
         streamer.epics.write().await.insert(TEST_EPIC.to_string());
 
-        let stopped_gen = {
+        let (stopped_gen, _) = {
             let _lifecycle = streamer.lifecycle_lock.lock().await;
             streamer
                 .stop_active_locked()
@@ -1253,6 +1268,39 @@ mod tests {
             "expected WebSocketError with transport failure detail, got {err:?}"
         );
         assert!(streamer.stopped_signal.read().await.is_none());
+        conn_task.await.expect("mock connection task exited");
+    }
+
+    /// Regression for #135: a failed transport close during teardown is logged
+    /// and does not abort `reconnect()` (so `add`/`remove` still proceed).
+    #[tokio::test]
+    async fn test_reconnect_continues_after_failed_transport_close() {
+        let streamer = DynamicMarketStreamer::new(HashSet::new());
+        streamer.epics.write().await.insert(TEST_EPIC.to_string());
+        *streamer.is_connected.write().await = true;
+        let gen_before = streamer.generation.fetch_add(1, Ordering::SeqCst) + 1;
+
+        let signal = Arc::new(Notify::new());
+        let (stopped_tx, stopped_rx) = tokio::sync::watch::channel(None);
+        *streamer.shutdown_signal.write().await = Some(Arc::clone(&signal));
+        *streamer.stopped_signal.write().await = Some(stopped_rx);
+
+        let conn_task = tokio::spawn(async move {
+            signal.notified().await;
+            let _ = stopped_tx.send(Some(ShutdownOutcome::Failed("transport reset".to_string())));
+        });
+
+        // Removing the last EPIC triggers `reconnect()`, which waits for the
+        // old task to finish, logs the close error, and continues into
+        // `start_internal` (returning Ok(()) offline because no EPICs remain).
+        streamer
+            .remove(TEST_EPIC.to_string())
+            .await
+            .expect("failed close must not abort reconnect");
+
+        assert!(streamer.get_epics().await.is_empty());
+        assert!(streamer.stopped_signal.read().await.is_none());
+        assert_ne!(streamer.generation.load(Ordering::SeqCst), gen_before);
         conn_task.await.expect("mock connection task exited");
     }
 }
