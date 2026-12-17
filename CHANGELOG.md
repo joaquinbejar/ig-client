@@ -21,7 +21,7 @@
     ```sql
     SELECT id, reference, amount, currency, pnl_eur, is_fee, raw
     FROM ig_options
-    WHERE raw::jsonb ->> 'profitAndLoss' ~ '(^[+-].*[+-]|--|\+\+|\+-|-\+)';
+    WHERE raw ~ '"profitAndLoss"\s*:\s*"([+-][^"]*[+-]|[^"]*(--|\+\+|\+-|-\+))';
     ```
     Review any matching rows manually and delete/re-import or correct them.
 
