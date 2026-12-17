@@ -18,6 +18,20 @@
   RFC-3986 percent-encoded, and `.` / `..` path segments are rejected with
   `AppError::InvalidInput` before dispatch (#139).
 
+### Fixed
+
+- Serialize per-key login, proactive refresh, and reactive 401 forced refresh
+  (single-flight with session-generation recheck), complete v2 account selection
+  before publishing the session, preserve switched accounts across
+  re-authentication, and require a nonempty replacement `X-SECURITY-TOKEN` from
+  `PUT /session` (#127).
+- Align OAuth (v3) `ws_info()` streaming token requests and returned
+  `WebsocketInfo.account_id` with the client's currently selected account before
+  and after session refreshes (#128).
+- Revoke every warmed API key slot in `HttpClient::logout()` without logging
+  into cold slots, always clearing local sessions even when a revocation fails
+  (#140).
+
 ## [0.21.3] - 2026-12-04
 
 ### Fixed

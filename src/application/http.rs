@@ -27,6 +27,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
+use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, error, warn};
 
 /// Simplified client for IG Markets API with automatic authentication
@@ -78,6 +79,10 @@ pub struct HttpClient {
     /// key still usable and park both, shutting the pool for an hour. Held only
     /// for that check and the store, never across an await.
     park_lock: StdMutex<()>,
+    /// Serializes client-level account switches (`switch_account`) so concurrent
+    /// v2 or v3 switches cannot interleave their `Auth` session update with the
+    /// client's `selected` account / per-slot effective account updates.
+    switch_lock: AsyncMutex<()>,
 }
 
 /// The account in force and the account-wide budget metered against it.
@@ -311,6 +316,7 @@ impl HttpClient {
             primary: AtomicUsize::new(primary),
             cursor: AtomicUsize::new(0),
             park_lock: StdMutex::new(()),
+            switch_lock: AsyncMutex::new(()),
         })
     }
 
@@ -343,6 +349,7 @@ impl HttpClient {
             primary: AtomicUsize::new(0),
             cursor: AtomicUsize::new(0),
             park_lock: StdMutex::new(()),
+            switch_lock: AsyncMutex::new(()),
         })
     }
 
@@ -734,10 +741,13 @@ impl HttpClient {
     }
 
     /// Gets WebSocket connection information for Lightstreamer, reusing the
-    /// cached session.
+    /// cached session and the currently selected account snapshot.
     ///
-    /// Delegates to [`Auth::ws_info`], which returns the cached session when it
-    /// is valid and only logs in when needed.
+    /// For OAuth (v3) clients, both the `GET /session?fetchSessionTokens=true`
+    /// request and the returned [`WebsocketInfo`] use the selected account from
+    /// [`Self::switch_account`] rather than the initial login account. Existing
+    /// Lightstreamer subscriptions keep the identity they were created with;
+    /// newly created streamers use the selected account.
     ///
     /// # Returns
     /// * `Ok(WebsocketInfo)` - Server endpoint, authentication tokens, and
@@ -747,7 +757,10 @@ impl HttpClient {
     /// # Errors
     /// Returns [`AppError`] when the session cannot be retrieved.
     pub async fn ws_info(&self) -> Result<WebsocketInfo, AppError> {
-        self.primary_auth().ws_info().await
+        let (selected_account, account_limiter) = self.selected_account();
+        self.primary_auth()
+            .ws_info_for_account(Some(&selected_account), Some(&account_limiter))
+            .await
     }
 
     /// Gets WebSocket connection information for Lightstreamer
@@ -997,9 +1010,11 @@ impl HttpClient {
                 RetryConfig::default()
             };
 
+            let (session, session_generation) = slot.auth.get_session_with_generation().await?;
             let result = self
                 .request_on_slot(
                     slot,
+                    &session,
                     &method,
                     url.as_str(),
                     body,
@@ -1039,6 +1054,9 @@ impl HttpClient {
                 // local clock still considered it valid (v2 lasts six hours), so
                 // nothing refreshed it, and every request returned 401 without
                 // ever attempting to authenticate again.
+                //
+                // Passing `session_generation` collapses concurrent 401s on the
+                // same invalidated session into a single re-authentication.
                 Err(AppError::OAuthTokenExpired | AppError::Unauthorized)
                     if policy == RequestPolicy::Standard && !replayed =>
                 {
@@ -1046,7 +1064,9 @@ impl HttpClient {
                         key = %redact_key(&slot.api_key),
                         "session rejected by IG, re-authenticating this key and replaying once"
                     );
-                    slot.auth.force_refresh().await?;
+                    slot.auth
+                        .force_refresh_if_unchanged(session_generation)
+                        .await?;
                     replayed = true;
                     // Pin the replay to this slot: it is the one whose session
                     // was just re-established.
@@ -1071,6 +1091,7 @@ impl HttpClient {
     async fn request_on_slot<B: Serialize>(
         &self,
         slot: &KeySlot,
+        session: &Session,
         method: &Method,
         url: &str,
         body: &Option<B>,
@@ -1079,8 +1100,6 @@ impl HttpClient {
         retry: RetryConfig,
         policy: RequestPolicy,
     ) -> Result<Response, AppError> {
-        let session = slot.auth.get_session().await?;
-
         // Account and its budget are read together, so a request never pairs one
         // account's header with another account's bucket.
         let (selected_account, account_limiter) = self.selected_account();
@@ -1218,17 +1237,24 @@ impl HttpClient {
         // classify a v3 pool as v2 and refuse a switch that costs nothing.
         let is_oauth = self.config.api_version.unwrap_or(2) == 3;
 
+        if !is_oauth && self.pool.len() > 1 {
+            return Err(AppError::InvalidInput(
+                "switch_account cannot be applied coherently to a multi-key v2 \
+                 pool: each key holds the account in its own session, so this \
+                 would cost one request per key; use api_version 3, which \
+                 selects the account per request, or build one client per \
+                 account"
+                    .to_string(),
+            ));
+        }
+
+        // Serialize the entire client-level switch (including the v2 `PUT
+        // /session`, the selected-account/limiter swap, and per-slot effective
+        // account updates) so concurrent switches cannot publish a cached
+        // session for one account alongside an effective account for another.
+        let _switch_guard = self.switch_lock.lock().await;
+
         if !is_oauth {
-            if self.pool.len() > 1 {
-                return Err(AppError::InvalidInput(
-                    "switch_account cannot be applied coherently to a multi-key v2 \
-                     pool: each key holds the account in its own session, so this \
-                     would cost one request per key; use api_version 3, which \
-                     selects the account per request, or build one client per \
-                     account"
-                        .to_string(),
-                ));
-            }
             // v2 carries the account in the session, so IG has to be told.
             self.primary_auth()
                 .switch_account(account_id, default_account)
@@ -1236,7 +1262,10 @@ impl HttpClient {
         }
 
         // Both models end here: the account in force, and the bucket metered
-        // against it, are replaced under one lock.
+        // against it, are replaced under one lock. Keep every slot's effective
+        // account in sync so refreshes and streaming token requests stay on the
+        // selected account. Existing Lightstreamer subscriptions retain the
+        // identity they were created with; new streamers will use `account_id`.
         let limiter = Self::build_account_limiter(account_id);
         {
             let mut guard = match self.selected.lock() {
@@ -1245,6 +1274,9 @@ impl HttpClient {
             };
             guard.id = account_id.to_string();
             guard.limiter = limiter;
+        }
+        for slot in &self.pool {
+            slot.auth.set_effective_account_id(account_id);
         }
         debug!(
             account = %crate::utils::id::mask_account_id(account_id),
@@ -1259,9 +1291,36 @@ impl HttpClient {
         self.primary_auth().get_session().await
     }
 
-    /// Logs out
+    /// Logs out every authenticated API key slot in the pool without logging
+    /// into unused (cold) slots.
+    ///
+    /// Every warmed slot's local session is cleared even if one or more
+    /// server-side revocations fail. If any revocation fails, the first error
+    /// is returned after all warmed slots have been processed. Logout does not
+    /// permanently close the client: any concurrent or subsequent request whose
+    /// slot was cleared will transparently log in again.
+    ///
+    /// # Errors
+    /// Returns the first [`AppError`] encountered while revoking warmed slots;
+    /// all local sessions are cleared regardless.
     pub async fn logout(&self) -> Result<(), AppError> {
-        self.primary_auth().logout().await
+        let mut first_error: Option<AppError> = None;
+        for slot in &self.pool {
+            if let Err(err) = slot.auth.logout().await {
+                warn!(
+                    key = %redact_key(&slot.api_key),
+                    error = %err,
+                    "failed to revoke API key slot session on logout; local session cleared"
+                );
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// Gets Auth reference
@@ -2113,5 +2172,231 @@ mod tests {
             !s.in_cooldown(),
             "the key returns to the pool once it refills"
         );
+    }
+
+    fn high_burst_test_client(
+        base_url: &str,
+        api_key: &str,
+        account_id: &str,
+    ) -> Arc<super::HttpClient> {
+        let mut cfg = Config::from_credentials(Credentials::new(
+            "user".into(),
+            "pass".into(),
+            account_id.into(),
+            api_key.into(),
+        ));
+        cfg.rest_api.base_url = base_url.to_string();
+        cfg.api_version = Some(2);
+        cfg.rate_limiter = super::RateLimiterConfig {
+            max_requests: 500,
+            period_seconds: 1,
+            burst_size: 500,
+        };
+        let account_limiter = RateLimiter::new(&cfg.rate_limiter);
+        Arc::new(
+            super::HttpClient::new_lazy_with_test_account_limiter(cfg, account_limiter)
+                .expect("test client builds"),
+        )
+    }
+
+    fn v2_session_json(account_id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "accountType": "CFD",
+            "accountInfo": {
+                "balance": 0.0,
+                "deposit": 0.0,
+                "profitLoss": 0.0,
+                "available": 0.0
+            },
+            "currencyIsoCode": "EUR",
+            "currencySymbol": "€",
+            "currentAccountId": account_id,
+            "lightstreamerEndpoint": "https://ls.example.invalid",
+            "accounts": [
+                {"accountId": account_id, "accountName": "Test", "preferred": true, "accountType": "CFD"}
+            ],
+            "clientId": "CLIENT",
+            "timezoneOffset": 0,
+            "hasActiveDemoAccounts": true,
+            "hasActiveLiveAccounts": false,
+            "trailingStopsEnabled": false,
+            "reroutingEnvironment": null,
+            "dealingEnabled": true
+        })
+    }
+
+    /// Regression for #127: simultaneous 401 responses followed by a failed
+    /// login share the single failed login (preserving the typed error variant)
+    /// across all queued callers, while allowing a later independent retry.
+    #[tokio::test]
+    async fn test_concurrent_401_failed_login_shares_typed_error_and_allows_retry() {
+        use super::AppError;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        #[derive(Debug, serde::Deserialize)]
+        struct OkBody {
+            #[allow(dead_code)]
+            ok: bool,
+        }
+
+        const ACC: &str = "ACC-FAIL-SHARE-UNIT";
+        let server = MockServer::start().await;
+        let login_count = Arc::new(AtomicUsize::new(0));
+
+        struct FlakyLogin {
+            count: Arc<AtomicUsize>,
+        }
+        impl wiremock::Respond for FlakyLogin {
+            fn respond(&self, _request: &wiremock::Request) -> ResponseTemplate {
+                let n = self.count.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 2 {
+                    return ResponseTemplate::new(401)
+                        .set_delay(Duration::from_millis(400))
+                        .set_body_json(serde_json::json!({
+                            "errorCode": "error.security.invalid-details"
+                        }));
+                }
+                ResponseTemplate::new(200)
+                    .insert_header("CST", format!("CST-{n}"))
+                    .insert_header("X-SECURITY-TOKEN", format!("XST-{n}"))
+                    .set_body_json(v2_session_json(ACC))
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/session"))
+            .respond_with(FlakyLogin {
+                count: Arc::clone(&login_count),
+            })
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/positions"))
+            .and(header("X-SECURITY-TOKEN", "XST-1"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "errorCode": "error.security.client-token-invalid"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/positions"))
+            .and(header("X-SECURITY-TOKEN", "XST-3"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
+            .mount(&server)
+            .await;
+
+        let client = high_burst_test_client(&server.uri(), "key-fail-share", ACC);
+
+        // Login #1 -> XST-1.
+        let sess = client.get_session().await.expect("initial login");
+        assert_eq!(sess.x_security_token.as_deref(), Some("XST-1"));
+        assert_eq!(login_count.load(Ordering::SeqCst), 1);
+
+        // 5 concurrent 401s hit login #2 (delayed 400ms, returns 401).
+        let mut handles = Vec::new();
+        for _ in 0..5 {
+            let c = Arc::clone(&client);
+            handles.push(tokio::spawn(async move {
+                c.get::<OkBody>("/positions", Some(2)).await
+            }));
+        }
+        for h in handles {
+            let res = h.await.expect("task joined");
+            assert!(
+                matches!(res, Err(AppError::Unauthorized)),
+                "every waiter must observe AppError::Unauthorized, got {res:?}"
+            );
+        }
+        assert_eq!(
+            login_count.load(Ordering::SeqCst),
+            2,
+            "all 5 concurrent 401s must share a single failed login"
+        );
+
+        // Later independent call retries cleanly (login #3 -> XST-3).
+        let later = client.get::<OkBody>("/positions", Some(2)).await;
+        assert!(later.is_ok(), "independent retry should succeed: {later:?}");
+        assert_eq!(login_count.load(Ordering::SeqCst), 3);
+    }
+
+    /// Regression for #127: overlapping failed generations do not clobber each
+    /// other's single-flight entry, and a truncated login response preserves a
+    /// transport error category (`Network` or `Io`) for both leader and waiters.
+    #[tokio::test]
+    async fn test_truncated_login_preserves_transport_error_and_per_gen_isolation() {
+        use super::AppError;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let connections = Arc::new(AtomicUsize::new(0));
+        let server_connections = Arc::clone(&connections);
+
+        // Keep accepting connections and count them so an extra login from a
+        // clobbered flight would be observed rather than masked by a closed socket.
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                server_connections.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nCST: C1\r\nX-SECURITY-TOKEN: X1\r\nContent-Length: 500\r\n\r\n{\"acc",
+                        )
+                        .await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let client = high_burst_test_client(&format!("http://{addr}"), "key-trunc", "ACC-TRUNC");
+        let auth = Arc::clone(client.primary_auth());
+
+        // Spawn two callers for generation 2 and one delayed caller for generation 1
+        // concurrently: generation 1 must not clobber generation 2's flight, and
+        // both leader and waiter must keep the same transient retry classification.
+        let a1 = Arc::clone(&auth);
+        let a2 = Arc::clone(&auth);
+        let a_old = Arc::clone(&auth);
+        let h1 = tokio::spawn(async move { a1.force_refresh_if_unchanged(2).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let h_old = tokio::spawn(async move { a_old.force_refresh_if_unchanged(1).await });
+        let h2 = tokio::spawn(async move { a2.force_refresh_if_unchanged(2).await });
+
+        let r1 = h1.await.expect("h1 joined");
+        let r2 = h2.await.expect("h2 joined");
+        let r_old = h_old.await.expect("h_old joined");
+
+        for (label, res) in [
+            ("leader-gen2", r1),
+            ("waiter-gen2", r2),
+            ("delayed-gen1", r_old),
+        ] {
+            let err = res.expect_err("truncated login must fail");
+            assert!(
+                matches!(err, AppError::Network(_) | AppError::Io(_)),
+                "{label} must preserve transport error category, got {err:?}"
+            );
+            assert!(
+                crate::application::client::is_transient_confirmation_error(&err),
+                "{label} must preserve transient retry classification, got {err:?}"
+            );
+        }
+
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            2,
+            "expected exactly two login attempts, one per generation"
+        );
+
+        server_task.abort();
+        let _ = server_task.await;
     }
 }
