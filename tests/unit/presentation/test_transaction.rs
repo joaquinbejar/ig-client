@@ -195,3 +195,45 @@ fn test_transaction_list_try_from_and_as_ref() {
     assert_eq!(slice[1].pnl_eur, None);
     assert_eq!(slice[1].amount, -50.0);
 }
+
+#[test]
+fn test_store_transaction_normalizes_ig_currency_symbols() {
+    // IG `history/transactions` commonly sends "E" / "€" for EUR, "£" for GBP,
+    // and "$" for USD.
+    let eur_e =
+        StoreTransaction::try_from(sample_tx("E", "E100.50", "DEAL", "2024-01-15T10:30:00"))
+            .expect("IG 'E' currency normalizes to EUR");
+    assert_eq!(eur_e.currency, "EUR");
+    assert_eq!(eur_e.amount, 100.50);
+    assert_eq!(eur_e.pnl_eur, Some(100.50));
+    assert!(!eur_e.is_fee);
+
+    let eur_fee =
+        StoreTransaction::try_from(sample_tx("E", "E-0.50", "WITH", "2024-01-15T10:30:00"))
+            .expect("IG 'E' WITH below threshold is classified as fee");
+    assert_eq!(eur_fee.currency, "EUR");
+    assert_eq!(eur_fee.pnl_eur, Some(-0.50));
+    assert!(eur_fee.is_fee);
+
+    let eur_sym =
+        StoreTransaction::try_from(sample_tx("€", "€0.25", "WITH", "2024-01-15T10:30:00"))
+            .expect("IG '€' currency normalizes to EUR");
+    assert_eq!(eur_sym.currency, "EUR");
+    assert_eq!(eur_sym.pnl_eur, Some(0.25));
+    assert!(eur_sym.is_fee);
+
+    let gbp_sym =
+        StoreTransaction::try_from(sample_tx("£", "£-500.00", "WITH", "2024-01-15T10:30:00"))
+            .expect("IG '£' currency normalizes to GBP");
+    assert_eq!(gbp_sym.currency, "GBP");
+    assert_eq!(gbp_sym.amount, -500.00);
+    assert_eq!(gbp_sym.pnl_eur, None);
+    assert!(!gbp_sym.is_fee);
+
+    let usd_sym =
+        StoreTransaction::try_from(sample_tx("$", "$42.10", "DEAL", "2024-01-15T10:30:00"))
+            .expect("IG '$' currency normalizes to USD");
+    assert_eq!(usd_sym.currency, "USD");
+    assert_eq!(usd_sym.amount, 42.10);
+    assert_eq!(usd_sym.pnl_eur, None);
+}

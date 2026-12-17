@@ -122,6 +122,22 @@ pub fn parse_transaction_amount(raw: &str, reference: &str) -> Result<f64, AppEr
     Ok(signed)
 }
 
+/// Normalizes an IG transaction `currency` field into an uppercase ISO-4217
+/// code. IG's `history/transactions` endpoint commonly emits short symbols
+/// (`"E"` / `"€"` for euros, `"£"` for pounds, `"$"` for US dollars) rather
+/// than ISO codes.
+fn normalize_transaction_currency(raw: &str) -> String {
+    match raw.trim() {
+        "E" | "e" | "€" => "EUR".to_string(),
+        "£" => "GBP".to_string(),
+        "$" | "US$" => "USD".to_string(),
+        "A$" => "AUD".to_string(),
+        "C$" => "CAD".to_string(),
+        "S$" => "SGD".to_string(),
+        other => other.to_ascii_uppercase(),
+    }
+}
+
 /// Represents a processed transaction from IG Markets with parsed fields
 #[derive(DebugPretty, DisplaySimple, Serialize, Deserialize, PartialEq, Clone, Default)]
 pub struct StoreTransaction {
@@ -230,7 +246,7 @@ impl TryFrom<&AccountTransaction> for StoreTransaction {
             })?;
 
         let amount = parse_transaction_amount(&raw.profit_and_loss, &raw.reference)?;
-        let currency = raw.currency.trim().to_ascii_uppercase();
+        let currency = normalize_transaction_currency(&raw.currency);
         if currency.is_empty() {
             return Err(AppError::InvalidInput(format!(
                 "transaction {}: empty currency",
