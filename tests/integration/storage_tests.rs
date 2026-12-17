@@ -480,6 +480,86 @@ async fn test_store_transactions_mixed_eur_and_gbp_batch() {
         .await;
 }
 
+/// Regression for #132: a legacy `ig_options` row where a `£-500.00` GBP
+/// withdrawal was stored as `pnl_eur = 0.0`, `is_fee = true`, `amount = NULL`,
+/// `currency = NULL` must be repaired from `raw` by `initialize_ig_options_table`.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL via DATABASE_URL"]
+async fn test_legacy_ig_options_backfill_repairs_zeroed_gbp_row() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let reference = "TEST-PR153-LEGACY-GBP";
+
+    initialize_ig_options_table(&pool)
+        .await
+        .expect("ig_options initialization should succeed");
+    let _ = sqlx::query("DELETE FROM ig_options WHERE reference = $1")
+        .bind(reference)
+        .execute(&pool)
+        .await;
+
+    let raw_gbp = serde_json::json!({
+        "date": "2024-01-15",
+        "dateUtc": "2024-01-15T10:30:00",
+        "openDateUtc": "2024-01-15T10:30:00",
+        "instrumentName": "Withdrawal",
+        "period": "-",
+        "profitAndLoss": "£-500.00",
+        "transactionType": "WITH",
+        "reference": reference,
+        "openLevel": "0",
+        "closeLevel": "0",
+        "size": "0",
+        "currency": "GBP",
+        "cashTransaction": true
+    })
+    .to_string();
+
+    // Seed a legacy-shaped row with zeroed pnl_eur, wrong is_fee = true, and
+    // NULL amount/currency.
+    sqlx::query(
+        r#"
+        INSERT INTO ig_options (
+            reference, deal_date, transaction_type, amount, currency,
+            pnl_eur, is_fee, raw, raw_hash
+        )
+        VALUES ($1, NOW(), 'WITH', NULL, NULL, 0.0, TRUE, $2, md5($2))
+        "#,
+    )
+    .bind(reference)
+    .bind(&raw_gbp)
+    .execute(&pool)
+    .await
+    .expect("seed legacy row");
+
+    // Re-running initialization must backfill from `raw` via StoreTransaction::try_from.
+    initialize_ig_options_table(&pool)
+        .await
+        .expect("backfill migration should succeed");
+
+    let row = sqlx::query(
+        "SELECT amount, currency, pnl_eur, is_fee FROM ig_options WHERE reference = $1",
+    )
+    .bind(reference)
+    .fetch_one(&pool)
+    .await
+    .expect("repaired row exists");
+    let amount: Option<f64> = row.get("amount");
+    let currency: Option<String> = row.get("currency");
+    let pnl_eur: Option<f64> = row.get("pnl_eur");
+    let is_fee: bool = row.get("is_fee");
+    assert_eq!(amount, Some(-500.0));
+    assert_eq!(currency.as_deref(), Some("GBP"));
+    assert_eq!(pnl_eur, None);
+    assert!(!is_fee);
+
+    let _ = sqlx::query("DELETE FROM ig_options WHERE reference = $1")
+        .bind(reference)
+        .execute(&pool)
+        .await;
+}
+
 /// Regression for #129: storing the same node ID and EPIC under two exchanges
 /// (`IG_EU` and `IG_UK`) and refreshing each independently must keep both
 /// exchanges isolated without overwriting or duplicating rows.
