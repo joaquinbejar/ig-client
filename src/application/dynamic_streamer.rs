@@ -481,6 +481,42 @@ impl DynamicMarketStreamer {
                     return Ok(());
                 }
 
+                // If a previous disconnect was cancelled or timed out while
+                // teardown was still running, wait for the old session to
+                // finish before starting a new one so `stopped_signal` cannot
+                // be overwritten while the old task is still closing. When a
+                // prior session already ended on its own, its outcome is
+                // already `Some(_)` and we simply clear the stale receiver.
+                let pending_stopped = self.stopped_signal.read().await.clone();
+                if let Some(mut stopped) = pending_stopped {
+                    let still_pending = stopped.borrow().is_none();
+                    if still_pending {
+                        let wait_result = tokio::time::timeout(
+                            SHUTDOWN_GRACE,
+                            stopped.wait_for(|done| done.is_some()),
+                        )
+                        .await
+                        .map(|inner| inner.map(|_| ()));
+                        match wait_result {
+                            Ok(Ok(())) | Ok(Err(_)) => {
+                                *self.stopped_signal.write().await = None;
+                            }
+                            Err(_) => {
+                                warn!(
+                                    grace_ms = SHUTDOWN_GRACE.as_millis(),
+                                    "previous streaming connection still shutting down; refusing start"
+                                );
+                                return Err(AppError::WebSocketError(format!(
+                                    "previous streaming connection did not confirm shutdown within {}ms",
+                                    SHUTDOWN_GRACE.as_millis()
+                                )));
+                            }
+                        }
+                    } else {
+                        *self.stopped_signal.write().await = None;
+                    }
+                }
+
                 let epics = self.get_epics().await;
                 if epics.is_empty() {
                     warn!("No EPICs to subscribe to");
@@ -1222,6 +1258,17 @@ mod tests {
         h1.abort();
         let _ = h1.await;
 
+        // Another clone calling start() before teardown finishes must also
+        // wait instead of overwriting `stopped_signal`.
+        let mut starter = streamer.clone();
+        let mut h_start = tokio::spawn(async move { starter.start().await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut h_start)
+                .await
+                .is_err(),
+            "start() from another clone must wait while prior teardown is still paused"
+        );
+
         // Second disconnect must still wait until teardown actually finishes.
         let mut second = streamer.clone();
         let mut h2 = tokio::spawn(async move { second.disconnect().await });
@@ -1233,6 +1280,11 @@ mod tests {
         );
 
         release_teardown.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), h_start)
+            .await
+            .expect("start completes once teardown finishes")
+            .expect("start task joined")
+            .expect("start succeeds");
         tokio::time::timeout(Duration::from_secs(2), h2)
             .await
             .expect("second disconnect completes once teardown finishes")
@@ -1240,6 +1292,18 @@ mod tests {
             .expect("second disconnect succeeds");
         assert!(streamer.stopped_signal.read().await.is_none());
         teardown_task.await.expect("teardown task exited");
+
+        // When a prior session already ended on its own (`Some(Clean)` is
+        // already stored), start() clears the stale receiver without waiting.
+        let (done_tx, done_rx) = tokio::sync::watch::channel(Some(ShutdownOutcome::Clean));
+        *streamer.stopped_signal.write().await = Some(done_rx);
+        let mut restart = streamer.clone();
+        tokio::time::timeout(Duration::from_millis(200), restart.start())
+            .await
+            .expect("start after self-ended session must not wait")
+            .expect("start succeeds");
+        assert!(streamer.stopped_signal.read().await.is_none());
+        drop(done_tx);
     }
 
     /// Regression for #135: a failed transport close surfaces an error to the
