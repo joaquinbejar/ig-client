@@ -125,13 +125,21 @@ client.switch_account("ACCOUNT_ID", None).await?;
 // Get current streaming / session account info
 let ws_info = client.ws_info().await?;
 println!("Current account: {}", ws_info.account_id);
+```
 
-// For direct session inspection or logout, use HttpClient:
+> **Note on session inspection and logout:** `Client` does not currently expose
+> `get_session()` or `logout()`. If your application needs direct session
+> inspection or explicit logout, use `HttpClient` itself for your requests so
+> you inspect and log out that same session (do not build a second `HttpClient`
+> alongside `Client`):
+
+```rust
 let http_client = HttpClient::new_lazy(config)?;
 let session = http_client.get_session().await?;
 if session.is_oauth() {
     println!("Using OAuth authentication");
 }
+// ... make requests through `http_client` ...
 http_client.logout().await?;
 ```
 
@@ -217,23 +225,6 @@ let positions = client.get_positions().await?;
 ```
 
 ## Advanced Usage
-
-### Using with Existing Services
-
-You can still use the new client with existing service implementations:
-
-```rust
-let client = Client::with_config(config)?;
-
-// Build an HttpClient when you need direct access to Auth or Session
-let http_client = HttpClient::new_lazy(config)?;
-let auth = http_client.auth();
-let session = http_client.get_session().await?;
-
-// Use with existing services
-let market_service = MarketServiceImpl::new(config, http_client);
-let markets = market_service.get_market_navigation(&session).await?;
-```
 
 ### Long-Running Applications
 
