@@ -154,6 +154,17 @@ fn test_store_transaction_rejects_invalid_amounts_and_dates() {
         "abc",
         "£",
         "--12.50",
+        "++12.50",
+        "+-12.50",
+        "-+12.50",
+        "E--0.50",
+        "E++0.50",
+        "E+-0.50",
+        "E-+0.50",
+        "+£-12.50",
+        "-£+12.50",
+        "-£-12.50",
+        "+£+12.50",
         "12,50",
         "€1.234,56",
         "NaN",
@@ -167,6 +178,33 @@ fn test_store_transaction_rejects_invalid_amounts_and_dates() {
             "expected error for amount '{bad}'"
         );
     }
+
+    // Duplicate/conflicting signs must also fail through StoreTransaction::try_from.
+    assert!(matches!(
+        StoreTransaction::try_from(sample_tx("E", "E--0.50", "WITH", "2024-01-15T10:30:00")),
+        Err(AppError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        StoreTransaction::try_from(sample_tx("£", "+£-12.50", "WITH", "2024-01-15T10:30:00")),
+        Err(AppError::InvalidInput(_))
+    ));
+
+    // Valid negative amounts retain their sign and GBP never populates pnl_eur.
+    let valid_eur_neg =
+        StoreTransaction::try_from(sample_tx("E", "E-0.50", "WITH", "2024-01-15T10:30:00"))
+            .expect("valid E-0.50");
+    assert_eq!(valid_eur_neg.amount, -0.50);
+    assert_eq!(valid_eur_neg.currency, "EUR");
+    assert_eq!(valid_eur_neg.pnl_eur, Some(-0.50));
+    assert!(valid_eur_neg.is_fee);
+
+    let valid_gbp_neg =
+        StoreTransaction::try_from(sample_tx("£", "-£12.50", "DEAL", "2024-01-15T10:30:00"))
+            .expect("valid -£12.50");
+    assert_eq!(valid_gbp_neg.amount, -12.50);
+    assert_eq!(valid_gbp_neg.currency, "GBP");
+    assert_eq!(valid_gbp_neg.pnl_eur, None);
+    assert!(!valid_gbp_neg.is_fee);
 
     // Invalid amount on WITH must fail instead of silently becoming 0.0 / is_fee=true.
     assert!(matches!(

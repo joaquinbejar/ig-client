@@ -30,12 +30,12 @@ pub fn parse_transaction_amount(raw: &str, reference: &str) -> Result<f64, AppEr
         )));
     }
 
-    let (neg_before, rest) = if let Some(stripped) = s.strip_prefix('-') {
-        (true, stripped.trim_start())
+    let (has_sign_before, neg_before, rest) = if let Some(stripped) = s.strip_prefix('-') {
+        (true, true, stripped.trim_start())
     } else if let Some(stripped) = s.strip_prefix('+') {
-        (false, stripped.trim_start())
+        (true, false, stripped.trim_start())
     } else {
-        (false, s)
+        (false, false, s)
     };
 
     // Strip recognised IG currency prefix markers (ordered longest-first).
@@ -52,16 +52,16 @@ pub fn parse_transaction_amount(raw: &str, reference: &str) -> Result<f64, AppEr
         .trim_start();
 
     let (neg_after, num_part) = if let Some(stripped) = rest.strip_prefix('-') {
-        if neg_before {
+        if has_sign_before {
             return Err(AppError::InvalidInput(format!(
-                "transaction {reference}: duplicate sign in profitAndLoss '{raw}'"
+                "transaction {reference}: duplicate or conflicting signs in profitAndLoss '{raw}'"
             )));
         }
         (true, stripped.trim_start())
     } else if let Some(stripped) = rest.strip_prefix('+') {
-        if neg_before {
+        if has_sign_before {
             return Err(AppError::InvalidInput(format!(
-                "transaction {reference}: conflicting signs in profitAndLoss '{raw}'"
+                "transaction {reference}: duplicate or conflicting signs in profitAndLoss '{raw}'"
             )));
         }
         (false, stripped.trim_start())
@@ -72,6 +72,11 @@ pub fn parse_transaction_amount(raw: &str, reference: &str) -> Result<f64, AppEr
     if num_part.is_empty() {
         return Err(AppError::InvalidInput(format!(
             "transaction {reference}: missing digits in profitAndLoss '{raw}'"
+        )));
+    }
+    if num_part.starts_with('-') || num_part.starts_with('+') {
+        return Err(AppError::InvalidInput(format!(
+            "transaction {reference}: duplicate or conflicting signs in profitAndLoss '{raw}'"
         )));
     }
 

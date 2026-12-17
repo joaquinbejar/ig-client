@@ -70,16 +70,25 @@ pub async fn initialize_ig_options_table(pool: &PgPool) -> Result<(), AppError> 
         .execute(pool)
         .await?;
 
-    // Backfill legacy rows in Rust by re-parsing `raw` into `AccountTransaction`
-    // and running `StoreTransaction::try_from`, updating `amount`, `currency`,
-    // `pnl_eur`, and `is_fee` together. This repairs rows where the legacy
-    // parser could not read `£`/`€` amounts and stored `pnl_eur = 0.0` with
-    // `is_fee = true`. Rows whose `raw` cannot be parsed keep their NULLs and
-    // are logged rather than aborting initialization.
-    let legacy_rows: Vec<(i64, String)> =
-        sqlx::query_as("SELECT id, raw FROM ig_options WHERE amount IS NULL OR currency IS NULL")
-            .fetch_all(pool)
-            .await?;
+    // Backfill legacy rows and rows carrying unnormalized IG currency symbols
+    // in Rust by re-parsing `raw` into `AccountTransaction` and running
+    // `StoreTransaction::try_from`, updating `amount`, `currency`, `pnl_eur`,
+    // and `is_fee` atomically. This repairs both pre-0.22 rows (NULL
+    // amount/currency or legacy 0.0 / is_fee = true) and rows written by
+    // earlier builds with raw IG currency symbols (`E`, `€`, `£`, `$`, etc.)
+    // where `pnl_eur` was NULL and `is_fee` was false. Rows whose `raw` cannot
+    // be parsed are preserved untouched and logged for manual review.
+    let legacy_rows: Vec<(i64, String)> = sqlx::query_as(
+        r#"
+        SELECT id, raw
+        FROM ig_options
+        WHERE amount IS NULL
+           OR currency IS NULL
+           OR BTRIM(currency) IN ('E', 'e', '€', '£', '$', 'US$', 'A$', 'C$', 'S$')
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
 
     if !legacy_rows.is_empty() {
         let mut tx = pool.begin().await?;
