@@ -533,12 +533,20 @@ impl StreamerState {
     }
 }
 
-/// Spawns a detached retirement task that covers BOTH explicit unsubscribe
-/// dispatch AND waiting for `old_entry.task` under a single bounded deadline
-/// (`deadline`). If the deadline expires (for example, Lightstreamer's bounded
-/// command queue is stalled), the task aborts `old_entry.task` and publishes
-/// [`RetirementOutcome::Failed`] so callers fail instead of starting an
-/// overlapping subscription.
+/// Spawns a detached retirement task under a single bounded deadline
+/// (`deadline`) covering both explicit unsubscribe dispatch and waiting for
+/// `old_entry.task` to observe `Unsubscribed`.
+///
+/// - If `unsubscribe_fn` itself cannot be queued before `deadline` (e.g.
+///   Lightstreamer's bounded command queue is stalled), the old task is aborted
+///   and [`RetirementOutcome::Failed`] is published so callers do not start an
+///   overlapping subscription.
+/// - Once `unsubscribe_fn` returns, the delete is already ordered ahead of any
+///   subsequent `subscribe`; if `Unsubscribed` never arrives (for example, the
+///   original `add` never reached IG so IG refuses the delete via
+///   `SessionEvent::RequestRejected`), the old task is aborted after the
+///   remaining budget and [`RetirementOutcome::Completed`] is published so
+///   recovery proceeds immediately.
 fn spawn_retirement_task<F, Fut>(
     mut old_entry: Entry,
     unsubscribe_fn: F,
@@ -551,21 +559,24 @@ where
 {
     tokio::spawn(async move {
         let sub_id = old_entry.subscription_id;
-        let outcome = tokio::time::timeout(deadline, async {
-            unsubscribe_fn(sub_id).await;
-            let _ = (&mut old_entry.task).await;
-        })
-        .await;
-        match outcome {
-            Ok(()) => {
-                let _ = retire_tx.send(RetirementOutcome::Completed);
-            }
-            Err(_) => {
-                old_entry.task.abort();
-                let _ = old_entry.task.await;
-                let _ = retire_tx.send(RetirementOutcome::Failed);
-            }
+        let end = tokio::time::Instant::now() + deadline;
+        if tokio::time::timeout_at(end, unsubscribe_fn(sub_id))
+            .await
+            .is_err()
+        {
+            old_entry.task.abort();
+            let _ = old_entry.task.await;
+            let _ = retire_tx.send(RetirementOutcome::Failed);
+            return;
         }
+        if tokio::time::timeout_at(end, &mut old_entry.task)
+            .await
+            .is_err()
+        {
+            old_entry.task.abort();
+            let _ = old_entry.task.await;
+        }
+        let _ = retire_tx.send(RetirementOutcome::Completed);
     })
 }
 
@@ -2111,6 +2122,77 @@ mod tests {
         assert!(
             dropped.load(Ordering::SeqCst),
             "old subscription stream must be aborted on retirement timeout"
+        );
+    }
+
+    /// Regression for #157: when the original `add` never reached IG, IG
+    /// refuses the delete via `SessionEvent::RequestRejected` and never sends
+    /// `SubscriptionEvent::Unsubscribed`. Because `unsubscribe_fn` already
+    /// queued the delete ahead of any new `subscribe`, retirement aborts the
+    /// old task after the remaining budget and reports `Completed` so recovery
+    /// proceeds immediately instead of failing.
+    #[tokio::test]
+    async fn test_unsubscribe_queued_without_unsubscribed_event_completes_retirement() {
+        let epic = "IX.D.NO_UNSUB.IP";
+        let timeout = Duration::from_secs(5);
+        let cooldown = Duration::from_secs(30);
+        let (shutdown_tx, _) = watch::channel(false);
+        let session_gen = Arc::new(AtomicU64::new(1));
+        let mut state = new_test_state();
+        let base = Instant::now();
+
+        let (_ev, _act, dropped) = insert_mock_entry(
+            &mut state,
+            epic,
+            base,
+            0,
+            session_gen,
+            shutdown_tx.subscribe(),
+        );
+
+        let action = state
+            .plan_entry_action(epic, base + timeout, timeout, cooldown, 4, 1, 1, true)
+            .expect("plan retirement");
+        let EntryAction::StartRetirement {
+            old_entry,
+            retire_tx,
+            mut done_rx,
+        } = action
+        else {
+            panic!("expected StartRetirement");
+        };
+
+        // `unsubscribe_fn` returns immediately (delete queued), but no
+        // `SubscriptionEvent::Unsubscribed` is ever sent on `_ev`.
+        let task = spawn_retirement_task(
+            old_entry,
+            |_sub_id| async {},
+            Duration::from_millis(40),
+            retire_tx,
+        );
+        state.retiring.insert(
+            epic.to_string(),
+            RetirementHandle {
+                done_rx: done_rx.clone(),
+                task,
+            },
+        );
+
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(300),
+            done_rx.wait_for(|&s| s != RetirementOutcome::Pending),
+        )
+        .await
+        .expect("retirement finishes within remaining grace budget")
+        .expect("retire_tx open");
+        assert_eq!(
+            *outcome,
+            RetirementOutcome::Completed,
+            "queued unsubscribe without Unsubscribed event must complete retirement so recovery proceeds"
+        );
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "old subscription stream must be dropped before replacement"
         );
     }
 
