@@ -5,13 +5,15 @@
 ### Removed (breaking)
 
 - Removed retired `MARKET:{epic}` streaming APIs (`StreamerClient::market_subscribe`,
-  `StreamingMarketField`, `StreamingMarketData`, `MarketDataFields`,
-  `MarketListener`, `MarketListenerResult`, `market_data_from_item_update`)
-  because IG retired the `MARKET:` Lightstreamer group (#145, #149).
+  `StreamingMarketField`, `PresentationMarketData`, `MarketFields`,
+  `market_data_from_item_update`) because IG retired the `MARKET:` Lightstreamer
+  group (#145, #149).
 - Removed dead `MARKET:`-only fields from `PriceFields` (`bid`, `offer`,
   `change`, `change_pct`, `market_delay`, `market_state`, `update_time`) so
   callers migrating from `MARKET:` to `PRICE:` get a compile-time error instead
   of silent `None` values (#149).
+- Changed `DynamicMarketStreamer::new` parameter type from
+  `HashSet<StreamingMarketField>` to `HashSet<StreamingPriceField>` (#146).
   - **Migration note (#148)**: Replace `StreamerClient::market_subscribe` with
     `StreamerClient::price_subscribe` (or `QuoteStreamer` / `DynamicMarketStreamer`
     with `StreamingPriceField`), and read `PriceFields::bid_price1`,

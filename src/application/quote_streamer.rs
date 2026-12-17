@@ -86,8 +86,8 @@ impl StreamQuote {
         });
         Self {
             epic: epic.to_string(),
-            bid: fields.bid_price1.or(fields.bid),
-            offer: fields.ask_price1.or(fields.offer),
+            bid: fields.bid_price1,
+            offer: fields.ask_price1,
             dealing_flag: flag,
             timestamp: fields.timestamp,
             received_at: Utc::now(),
