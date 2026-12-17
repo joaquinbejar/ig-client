@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.23.0] - Unreleased
+## [0.22.0] - 2026-12-17
 
 ### Removed (breaking)
 
@@ -22,6 +22,9 @@
 
 ### Added
 
+- Support IG UK two-level `OPTIONS` categories (`referenceEpic` / `maturityType`
+  filtering) and `totalPages`-aware pagination while remaining backwards
+  compatible with IG EU (#144).
 - `AppError::HistoryPagination` for 1-based paginated history endpoints
   (`history/transactions` and `indicativecostsandcharges/history`) when page
   metadata is invalid, inconsistent (shrinking or zeroed mid-traversal), or
