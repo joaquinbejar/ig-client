@@ -88,6 +88,10 @@
   (#133).
 - Make `QuoteStreamer::close()` idempotent and safe against tasks subscribed
   concurrently with shutdown (#134).
+- Add bounded recovery in `QuoteStreamer` for unactivated subscriptions after
+  `SessionEvent::RequestOutcomeUncertain`, retiring the old subscription before
+  replacement while preserving healthy subscriptions activated by a delayed
+  `SUBOK` (#157).
 - Make `DynamicMarketStreamer::start()` idempotent, release `lifecycle_lock`
   during network setup with cancellable startup and EPIC reconciliation,
   invalidate generation on teardown, and surface typed shutdown errors when
