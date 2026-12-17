@@ -560,6 +560,161 @@ async fn test_legacy_ig_options_backfill_repairs_zeroed_gbp_row() {
         .await;
 }
 
+/// Regression for #160:
+/// 1) A malformed legacy row with duplicate signs (`E--0.50`) is rejected by
+///    `StoreTransaction::try_from` and left unchanged by
+///    `initialize_ig_options_table` instead of flipping to `+0.50`.
+/// 2) A valid `WITH` row previously stored with raw symbol `currency = 'E'`,
+///    `amount = -0.50`, `pnl_eur = NULL`, `is_fee = false` is repaired to
+///    `(-0.50, 'EUR', Some(-0.50), true)`, and a second initialization makes no
+///    further changes.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL via DATABASE_URL"]
+async fn test_ig_options_backfill_repairs_currency_symbols_and_preserves_duplicate_sign_rows() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let ref_dup = "TEST-DUP-SIGN-160";
+    let ref_sym = "TEST-EUR-SYM-160";
+    initialize_ig_options_table(&pool)
+        .await
+        .expect("ig_options initialization should succeed");
+    let _ = sqlx::query("DELETE FROM ig_options WHERE reference IN ($1, $2)")
+        .bind(ref_dup)
+        .bind(ref_sym)
+        .execute(&pool)
+        .await;
+
+    let raw_dup = serde_json::json!({
+        "date": "2024-01-15",
+        "dateUtc": "2024-01-15T10:30:00",
+        "openDateUtc": "2024-01-15T10:30:00",
+        "instrumentName": "Withdrawal",
+        "period": "-",
+        "profitAndLoss": "E--0.50",
+        "transactionType": "WITH",
+        "reference": ref_dup,
+        "openLevel": "0",
+        "closeLevel": "0",
+        "size": "0",
+        "currency": "E",
+        "cashTransaction": true
+    })
+    .to_string();
+
+    let raw_sym = serde_json::json!({
+        "date": "2024-01-15",
+        "dateUtc": "2024-01-15T10:30:00",
+        "openDateUtc": "2024-01-15T10:30:00",
+        "instrumentName": "Withdrawal",
+        "period": "-",
+        "profitAndLoss": "E-0.50",
+        "transactionType": "WITH",
+        "reference": ref_sym,
+        "openLevel": "0",
+        "closeLevel": "0",
+        "size": "0",
+        "currency": "E",
+        "cashTransaction": true
+    })
+    .to_string();
+
+    // Case 1: duplicate sign row with NULL amount/currency and pnl_eur = -0.50.
+    sqlx::query(
+        r#"
+        INSERT INTO ig_options (
+            reference, deal_date, transaction_type, amount, currency,
+            pnl_eur, is_fee, raw, raw_hash
+        )
+        VALUES ($1, NOW(), 'WITH', NULL, NULL, -0.50, TRUE, $2, md5($2))
+        "#,
+    )
+    .bind(ref_dup)
+    .bind(&raw_dup)
+    .execute(&pool)
+    .await
+    .expect("seed duplicate-sign row");
+
+    // Case 2: valid row previously stored with unnormalized currency 'E',
+    // NULL pnl_eur, and is_fee = false.
+    sqlx::query(
+        r#"
+        INSERT INTO ig_options (
+            reference, deal_date, transaction_type, amount, currency,
+            pnl_eur, is_fee, raw, raw_hash
+        )
+        VALUES ($1, NOW(), 'WITH', -0.50, 'E', NULL, FALSE, $2, md5($2))
+        "#,
+    )
+    .bind(ref_sym)
+    .bind(&raw_sym)
+    .execute(&pool)
+    .await
+    .expect("seed raw-symbol row");
+
+    initialize_ig_options_table(&pool)
+        .await
+        .expect("first backfill should succeed");
+
+    let dup_row = sqlx::query(
+        "SELECT amount, currency, pnl_eur, is_fee FROM ig_options WHERE reference = $1",
+    )
+    .bind(ref_dup)
+    .fetch_one(&pool)
+    .await
+    .expect("malformed row preserved");
+    assert_eq!(dup_row.get::<Option<f64>, _>("amount"), None);
+    assert_eq!(dup_row.get::<Option<String>, _>("currency"), None);
+    assert_eq!(dup_row.get::<Option<f64>, _>("pnl_eur"), Some(-0.50));
+    assert!(dup_row.get::<bool, _>("is_fee"));
+
+    let sym_row = sqlx::query(
+        "SELECT amount, currency, pnl_eur, is_fee, raw, raw_hash FROM ig_options WHERE reference = $1",
+    )
+    .bind(ref_sym)
+    .fetch_one(&pool)
+    .await
+    .expect("symbol row repaired");
+    assert_eq!(sym_row.get::<Option<f64>, _>("amount"), Some(-0.50));
+    assert_eq!(
+        sym_row.get::<Option<String>, _>("currency").as_deref(),
+        Some("EUR")
+    );
+    assert_eq!(sym_row.get::<Option<f64>, _>("pnl_eur"), Some(-0.50));
+    assert!(sym_row.get::<bool, _>("is_fee"));
+    let orig_raw: String = sym_row.get("raw");
+    let orig_hash: String = sym_row.get("raw_hash");
+
+    // Second initialization must be a no-op on the repaired row.
+    initialize_ig_options_table(&pool)
+        .await
+        .expect("second backfill should be idempotent");
+    let sym_row_after = sqlx::query(
+        "SELECT amount, currency, pnl_eur, is_fee, raw, raw_hash FROM ig_options WHERE reference = $1",
+    )
+    .bind(ref_sym)
+    .fetch_one(&pool)
+    .await
+    .expect("repaired row still present");
+    assert_eq!(sym_row_after.get::<Option<f64>, _>("amount"), Some(-0.50));
+    assert_eq!(
+        sym_row_after
+            .get::<Option<String>, _>("currency")
+            .as_deref(),
+        Some("EUR")
+    );
+    assert_eq!(sym_row_after.get::<Option<f64>, _>("pnl_eur"), Some(-0.50));
+    assert!(sym_row_after.get::<bool, _>("is_fee"));
+    assert_eq!(sym_row_after.get::<String, _>("raw"), orig_raw);
+    assert_eq!(sym_row_after.get::<String, _>("raw_hash"), orig_hash);
+
+    let _ = sqlx::query("DELETE FROM ig_options WHERE reference IN ($1, $2)")
+        .bind(ref_dup)
+        .bind(ref_sym)
+        .execute(&pool)
+        .await;
+}
+
 /// Regression for #129: storing the same node ID and EPIC under two exchanges
 /// (`IG_EU` and `IG_UK`) and refreshing each independently must keep both
 /// exchanges isolated without overwriting or duplicating rows.

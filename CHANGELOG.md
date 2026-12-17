@@ -1,5 +1,30 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- Reject duplicate or conflicting signs on either side of currency prefixes in
+  `parse_transaction_amount` (e.g. `E--0.50`, `+£-12.50`) so malformed amounts
+  return `AppError::InvalidInput` instead of double-negating into a positive
+  value (#160).
+- Extend `initialize_ig_options_table` backfill to also repair rows carrying
+  unnormalized IG currency symbols (`E`, `e`, `€`, `£`, `$`, `US$`, `A$`,
+  `C$`, `S$`) while preserving malformed rows untouched and logging them for
+  manual review (#160).
+  - **Recovery notes for previously migrated rows**: Calling
+    `initialize_ig_options_table` automatically repairs valid rows left with
+    raw currency symbols (e.g. `currency = 'E'`, `pnl_eur IS NULL`,
+    `is_fee = false`). To identify any rows that may have been affected by
+    duplicate signs in `profitAndLoss` before this fix, inspect `ig_options`
+    with:
+    ```sql
+    SELECT id, reference, amount, currency, pnl_eur, is_fee, raw
+    FROM ig_options
+    WHERE raw::jsonb ->> 'profitAndLoss' ~ '(^[+-].*[+-]|--|\+\+|\+-|-\+)';
+    ```
+    Review any matching rows manually and delete/re-import or correct them.
+
 ## [0.22.0] - 2026-12-17
 
 ### Removed (breaking)
