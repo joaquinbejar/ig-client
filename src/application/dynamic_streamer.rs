@@ -317,10 +317,10 @@ impl DynamicMarketStreamer {
     /// Returns [`AppError::WebSocketError`] if the active connection task drops
     /// its completion sender without confirming teardown or fails to confirm
     /// shutdown within [`SHUTDOWN_GRACE`].
-    async fn stop_active_locked(&self) -> Result<(), AppError> {
+    async fn stop_active_locked(&self) -> Result<u64, AppError> {
         // Invalidate the current generation first so any surviving forwarder
         // stops emitting ticks and any in-flight startup discards its session.
-        self.generation.fetch_add(1, Ordering::SeqCst);
+        let stopped_generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
 
         if let Some(cancel) = self.starting_cancel.write().await.take() {
             cancel.notify_one();
@@ -359,7 +359,7 @@ impl DynamicMarketStreamer {
                 }
             }
         }
-        Ok(())
+        Ok(stopped_generation)
     }
 
     /// Reconnects the streamer with the current list of EPICs.
@@ -375,14 +375,16 @@ impl DynamicMarketStreamer {
     async fn reconnect(&self) -> Result<(), AppError> {
         info!("Reconnecting with updated EPIC list...");
 
-        {
+        let stopped_generation = {
             let _lifecycle = self.lifecycle_lock.lock().await;
-            self.stop_active_locked().await?;
-        }
+            self.stop_active_locked().await?
+        };
 
-        // Start new connection if EPICs remain (releases `lifecycle_lock`
-        // during network login/subscription so `disconnect` is never blocked).
-        self.start_internal().await
+        // Start new connection if EPICs remain, passing `stopped_generation` so
+        // if another clone calls `disconnect()` in the gap after releasing
+        // `lifecycle_lock`, `start_internal` sees the generation mismatch and
+        // gives up instead of reopening the stream.
+        self.start_internal(Some(stopped_generation)).await
     }
 
     /// Internal method to start a connection without holding `lifecycle_lock`
@@ -392,10 +394,16 @@ impl DynamicMarketStreamer {
     /// login and subscription outside the lock while observing cancellation,
     /// and reconciles any EPIC mutations that arrived during setup before
     /// publishing the live session.
-    async fn start_internal(&self) -> Result<(), AppError> {
+    async fn start_internal(&self, mut expected_generation: Option<u64>) -> Result<(), AppError> {
         loop {
             let (epics, my_generation, cancel) = {
                 let _lifecycle = self.lifecycle_lock.lock().await;
+                if let Some(expected) = expected_generation
+                    && self.generation.load(Ordering::SeqCst) != expected
+                {
+                    debug!("startup superseded before starting; aborting reconnect");
+                    return Ok(());
+                }
                 if *self.is_connected.read().await || self.starting_cancel.read().await.is_some() {
                     debug!(
                         "DynamicMarketStreamer is already connected or starting; ignoring duplicate start"
@@ -410,6 +418,7 @@ impl DynamicMarketStreamer {
                 }
 
                 let my_generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+                expected_generation = Some(my_generation);
                 let cancel = Arc::new(Notify::new());
                 *self.starting_cancel.write().await = Some(Arc::clone(&cancel));
                 (epics, my_generation, cancel)
@@ -467,8 +476,16 @@ impl DynamicMarketStreamer {
                     return Ok(());
                 }
 
+                // Mark as connected BEFORE reading `self.epics` so any
+                // concurrent `add`/`remove`/`clear` that lands after this read
+                // observes `is_connected == true` and queues on `lifecycle_lock`
+                // for a reconnect instead of being missed. Reset to `false` if
+                // we discard or retry.
+                *self.is_connected.write().await = true;
+
                 let current_epics: HashSet<String> = self.epics.read().await.clone();
                 if current_epics.is_empty() {
+                    *self.is_connected.write().await = false;
                     debug!("EPIC set emptied during startup; discarding session");
                     drop(receiver);
                     let _ = new_client.disconnect().await;
@@ -476,6 +493,7 @@ impl DynamicMarketStreamer {
                 }
 
                 if current_epics != subscribed_set {
+                    *self.is_connected.write().await = false;
                     debug!("EPIC set changed during startup; reconciling with updated list");
                     drop(receiver);
                     let _ = new_client.disconnect().await;
@@ -508,9 +526,6 @@ impl DynamicMarketStreamer {
                     let (stopped_tx, stopped_rx) = tokio::sync::watch::channel(false);
                     *self.shutdown_signal.write().await = Some(Arc::clone(&signal));
                     *self.stopped_signal.write().await = Some(stopped_rx);
-
-                    // Mark as connected
-                    *self.is_connected.write().await = true;
 
                     // Spawn connection task in background
                     let is_connected = Arc::clone(&self.is_connected);
@@ -576,7 +591,7 @@ impl DynamicMarketStreamer {
     /// tokio::signal::ctrl_c().await?;
     /// ```
     pub async fn start(&mut self) -> Result<(), AppError> {
-        self.start_internal().await
+        self.start_internal(None).await
     }
 
     /// Connects to the Lightstreamer server and blocks until shutdown.
@@ -632,7 +647,7 @@ impl DynamicMarketStreamer {
     /// ```
     pub async fn disconnect(&mut self) -> Result<(), AppError> {
         let _lifecycle = self.lifecycle_lock.lock().await;
-        self.stop_active_locked().await?;
+        let _ = self.stop_active_locked().await?;
         info!("Disconnected from Lightstreamer server");
         Ok(())
     }
