@@ -619,6 +619,7 @@
 //! Please make sure your code passes all tests and linting checks before
 //! submitting a pull request.
 
+#![allow(rustdoc::redundant_explicit_links)]
 // Enables the "Available on crate feature ..." badges on docs.rs. Inert on
 // stable: nothing sets `docsrs` outside the docs.rs builder.
 #![cfg_attr(docsrs, feature(doc_cfg))]
