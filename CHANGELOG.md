@@ -18,6 +18,9 @@
   IG's reference for `GET /history/activity`, are read. Either one made the
   whole page of up to 500 activities undecodable.
 - `actions: null` in the details of an activity is an empty list.
+- Dropping the receiver of a `StreamerClient` subscription unsubscribes at once.
+  It used to wait for the next update, so a quiet instrument kept its place in
+  IG's limit of streamed instruments.
 
 ## [0.22.1] - 2026-12-17
 

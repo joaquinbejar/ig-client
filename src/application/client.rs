@@ -2129,66 +2129,10 @@ impl StreamerClient {
         let updates = self.ensure_session().await?.subscribe(subscription).await?;
 
         let (tx, rx) = mpsc::unbounded_channel();
-        let mut shutdown = self.shutdown_tx.subscribe();
+        let shutdown = self.shutdown_tx.subscribe();
         let label = label.to_owned();
 
-        let handle = tokio::spawn(async move {
-            let mut updates = updates;
-            loop {
-                let event = tokio::select! {
-                    _ = shutdown.changed() => {
-                        debug!(subscription = %label, "converter stopped by shutdown signal");
-                        return;
-                    }
-                    event = updates.next() => event,
-                };
-
-                let Some(event) = event else {
-                    debug!(subscription = %label, "converter stopped: subscription stream closed");
-                    return;
-                };
-
-                match event {
-                    SubscriptionEvent::Update(update) => {
-                        let data = convert(&StreamingUpdate::from(update.as_ref()));
-                        if tx.send(data).is_err() {
-                            debug!(subscription = %label, "converter stopped: receiver dropped");
-                            return;
-                        }
-                    }
-                    SubscriptionEvent::Activated {
-                        item_count,
-                        field_count,
-                        ..
-                    } => info!(
-                        subscription = %label,
-                        item_count,
-                        field_count,
-                        "subscription started"
-                    ),
-                    // Terminal for this subscription. The server's own code and
-                    // message; never a credential.
-                    SubscriptionEvent::Rejected(e) => {
-                        error!(subscription = %label, error = %e, "IG refused the subscription");
-                        return;
-                    }
-                    SubscriptionEvent::Unsubscribed => {
-                        info!(subscription = %label, "subscription ended");
-                        return;
-                    }
-                    SubscriptionEvent::Overflow {
-                        item_index,
-                        dropped_count,
-                    } => warn!(
-                        subscription = %label,
-                        item_index,
-                        dropped_count,
-                        "IG dropped updates for this item"
-                    ),
-                    other => debug!(subscription = %label, event = ?other, "subscription event"),
-                }
-            }
-        });
+        let handle = tokio::spawn(convert_updates(updates, tx, shutdown, label, convert));
         self.converter_tasks.push(handle);
 
         Ok(rx)
@@ -2694,6 +2638,81 @@ async fn wait_for_shutdown(signal: Option<Arc<Notify>>) {
     }
 }
 
+/// Turns the events of one subscription into decoded DTOs until the shutdown signal,
+/// the end of the stream or the drop of the receiver. It owns the stream: returning
+/// unsubscribes.
+#[cfg(feature = "streaming")]
+async fn convert_updates<S, T, C>(
+    mut updates: S,
+    tx: mpsc::UnboundedSender<T>,
+    mut shutdown: watch::Receiver<bool>,
+    label: String,
+    convert: C,
+) where
+    S: futures::Stream<Item = SubscriptionEvent> + Unpin,
+    C: Fn(&StreamingUpdate) -> T,
+{
+    loop {
+        let event = tokio::select! {
+            _ = shutdown.changed() => {
+                debug!(subscription = %label, "converter stopped by shutdown signal");
+                return;
+            }
+            // Without this the subscription would stay open until its next update.
+            () = tx.closed() => {
+                debug!(subscription = %label, "converter stopped: receiver dropped");
+                return;
+            }
+            event = updates.next() => event,
+        };
+
+        let Some(event) = event else {
+            debug!(subscription = %label, "converter stopped: subscription stream closed");
+            return;
+        };
+
+        match event {
+            SubscriptionEvent::Update(update) => {
+                let data = convert(&StreamingUpdate::from(update.as_ref()));
+                if tx.send(data).is_err() {
+                    debug!(subscription = %label, "converter stopped: receiver dropped");
+                    return;
+                }
+            }
+            SubscriptionEvent::Activated {
+                item_count,
+                field_count,
+                ..
+            } => info!(
+                subscription = %label,
+                item_count,
+                field_count,
+                "subscription started"
+            ),
+            // Terminal for this subscription. The server's own code and
+            // message; never a credential.
+            SubscriptionEvent::Rejected(e) => {
+                error!(subscription = %label, error = %e, "IG refused the subscription");
+                return;
+            }
+            SubscriptionEvent::Unsubscribed => {
+                info!(subscription = %label, "subscription ended");
+                return;
+            }
+            SubscriptionEvent::Overflow {
+                item_index,
+                dropped_count,
+            } => warn!(
+                subscription = %label,
+                item_index,
+                dropped_count,
+                "IG dropped updates for this item"
+            ),
+            other => debug!(subscription = %label, event = ?other, "subscription event"),
+        }
+    }
+}
+
 #[cfg(feature = "streaming")]
 impl Drop for StreamerClient {
     /// Signals and then abandons any converter task that
@@ -2801,11 +2820,11 @@ mod tests {
 // attributes.
 #[cfg(all(test, feature = "streaming"))]
 mod streaming_tests {
-    use super::{ClosedReason, StreamerClient, join_tasks};
+    use super::{ClosedReason, StreamerClient, SubscriptionEvent, convert_updates, join_tasks};
     use crate::error::AppError;
     use lightstreamer_rs::ServerError;
     use std::time::Duration;
-    use tokio::sync::watch;
+    use tokio::sync::{mpsc, watch};
     use tokio::task::JoinHandle;
 
     // --- Terminal close classification -------------------------------------
@@ -2890,6 +2909,27 @@ mod streaming_tests {
         let joined = tokio::time::timeout(Duration::from_secs(1), join_tasks(&mut tasks)).await;
         assert!(joined.is_ok(), "converters did not observe the shutdown");
         assert!(tasks.is_empty(), "join_tasks must drain the list");
+    }
+
+    #[tokio::test]
+    async fn test_dropping_the_receiver_ends_a_quiet_subscription() {
+        let (tx, rx) = mpsc::unbounded_channel::<()>();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        // A subscription that never delivers another event.
+        let quiet = futures::stream::pending::<SubscriptionEvent>();
+        let converter = tokio::spawn(convert_updates(
+            quiet,
+            tx,
+            shutdown,
+            "price".to_string(),
+            |_| (),
+        ));
+        drop(rx);
+        let ended = tokio::time::timeout(Duration::from_secs(1), converter).await;
+        assert!(
+            matches!(ended, Ok(Ok(()))),
+            "the subscription outlived its receiver"
+        );
     }
 
     #[tokio::test]
