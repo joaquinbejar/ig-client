@@ -1,9 +1,9 @@
 use crate::presentation::instrument::InstrumentType;
 use crate::presentation::market::MarketState;
-use crate::presentation::order::{Direction, OrderType, Status, TimeInForce};
+use crate::presentation::order::{Direction, OrderType, TimeInForce};
 use crate::presentation::serialization::string_as_float_opt;
 use pretty_simple_display::{DebugPretty, DisplaySimple};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 use std::ops::Add;
 
@@ -90,9 +90,12 @@ pub struct ActivityPaging {
 }
 
 /// Type of account activity
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, DisplaySimple, Deserialize, Serialize)]
+///
+/// A label this version does not list is kept in [`ActivityType::Unknown`], so
+/// one new label never makes a whole page of history unreadable.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, DisplaySimple, Deserialize, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[non_exhaustive]
 pub enum ActivityType {
     /// Activity related to editing stop and limit orders
     EditStopAndLimit,
@@ -102,6 +105,26 @@ pub enum ActivityType {
     System,
     /// Activity related to working orders
     WorkingOrder,
+    /// Any other label, with IG's text
+    #[serde(untagged)]
+    Unknown(String),
+}
+
+/// Status of an account activity
+///
+/// Separate from [`Status`](crate::presentation::order::Status), which also
+/// reads order confirmations: there an unknown status must stay an error.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, DisplaySimple, Deserialize, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[non_exhaustive]
+pub enum ActivityStatus {
+    /// The activity was accepted
+    Accepted,
+    /// The activity was rejected
+    Rejected,
+    /// Any other label, with IG's text; IG itself documents `UNKNOWN`
+    #[serde(untagged)]
+    Unknown(String),
 }
 
 /// Individual activity record
@@ -126,7 +149,7 @@ pub struct Activity {
     pub activity_type: ActivityType,
     /// Status of the activity
     #[serde(default)]
-    pub status: Option<Status>,
+    pub status: Option<ActivityStatus>,
     /// Description of the activity
     #[serde(default)]
     pub description: Option<String>,
@@ -152,8 +175,8 @@ pub struct ActivityDetails {
     /// Client-generated reference for the deal
     #[serde(rename = "dealReference", default)]
     pub deal_reference: Option<String>,
-    /// List of actions associated with this activity
-    #[serde(default)]
+    /// List of actions associated with this activity; empty when IG sends `null`
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub actions: Vec<ActivityAction>,
     /// Name of the market
     #[serde(rename = "marketName", default)]
@@ -196,11 +219,22 @@ pub struct ActivityDetails {
     pub limit_distance: Option<f64>,
 }
 
+fn null_as_empty<'de, D>(deserializer: D) -> Result<Vec<ActivityAction>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Types of actions that can be performed on an activity
-#[repr(u8)]
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, DisplaySimple, Deserialize, Serialize)]
+///
+/// A label this version does not list is kept in [`ActionType::Unknown`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, DisplaySimple, Deserialize, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[non_exhaustive]
 pub enum ActionType {
+    /// A limit order was amended
+    LimitOrderAmended,
     /// A limit order was deleted
     LimitOrderDeleted,
     /// A limit order was filled
@@ -231,10 +265,11 @@ pub enum ActionType {
     StopOrderOpened,
     /// A stop order was rolled
     StopOrderRolled,
-    /// Unknown action type
-    Unknown,
     /// A working order was deleted
     WorkingOrderDeleted,
+    /// Any other label, with IG's text; IG itself documents `UNKNOWN`
+    #[serde(untagged)]
+    Unknown(String),
 }
 
 /// Action associated with an activity
