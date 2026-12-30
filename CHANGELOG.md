@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-30
+
+### Added
+
+- `StreamerClient::price_events` subscribes like `price_subscribe` and yields
+  `PriceEvent`: the updates, an update that does not parse with its field and
+  value, and the end of the subscription with IG's code and message when IG
+  refused it. `price_subscribe` hides all three behind an empty update or a
+  closed receiver; its behaviour does not change.
+
 ### Changed (breaking)
 
 - `ActivityType` and `ActionType` keep a label they do not list in
