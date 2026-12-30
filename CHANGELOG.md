@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-30
+
+### Added
+
+- `Instrument::streaming_prices_available`: whether IG streams prices for the
+  instrument, as the market details say it; `None` when IG omits it.
+
+### Changed (breaking)
+
+- `DealingFlag`, `CategoryMarketStatus` and `StepUnit` keep a label they do not
+  list in `Unknown(String)`. They serialize back to IG's text, are
+  `#[non_exhaustive]` and are no longer `Copy`.
+
+### Fixed
+
+- A price update with a dealing flag that is not listed is read. The whole
+  update, prices included, was refused, so the instrument stayed without a quote.
+- A category row or the details of a market with an `instrumentType` that is not
+  listed are read, with `InstrumentType::Unknown`, as positions and working
+  orders already were.
+
 ## [0.23.1] - 2026-12-30
 
 ### Fixed

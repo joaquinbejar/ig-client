@@ -43,7 +43,11 @@ pub struct Instrument {
     )]
     pub value_of_one_pip: String,
     /// Type of the instrument
-    #[serde(rename = "instrumentType")]
+    #[serde(
+        rename = "instrumentType",
+        default,
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_instrument_type_opt"
+    )]
     pub instrument_type: Option<InstrumentType>,
     /// Expiry details including last dealing date
     #[serde(rename = "expiryDetails")]
@@ -60,6 +64,9 @@ pub struct Instrument {
     #[serde(rename = "chartCode")]
     /// Code used for charting this instrument
     pub chart_code: Option<String>,
+    /// Whether IG streams prices for this instrument; absent on some feeds
+    #[serde(rename = "streamingPricesAvailable", default)]
+    pub streaming_prices_available: Option<bool>,
 }
 
 /// Model for an instrument's currency
@@ -311,7 +318,9 @@ impl From<CategoryInstrument> for MarketData {
             Some(CategoryMarketStatus::ClosingsOnly) => "CLOSINGS_ONLY",
             Some(CategoryMarketStatus::DealNoEdit) => "DEAL_NO_EDIT",
             Some(CategoryMarketStatus::Tradeable) => "TRADEABLE",
-        };
+            Some(CategoryMarketStatus::Unknown(ref label)) => label.as_str(),
+        }
+        .to_owned();
         Self {
             epic: instrument.epic,
             instrument_name: instrument.instrument_name,
@@ -321,7 +330,7 @@ impl From<CategoryInstrument> for MarketData {
             expiry: instrument.expiry,
             high_limit_price: None,
             low_limit_price: None,
-            market_status: market_status.to_owned(),
+            market_status,
             net_change: instrument.net_change,
             percentage_change: instrument.percentage_change,
             update_time: instrument.update_time,
@@ -456,9 +465,12 @@ pub struct ExpiryDetails {
     pub settlement_info: Option<String>,
 }
 
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 /// Unit for step distances in trading rules
+///
+/// A unit this version does not list is kept in [`StepUnit::Unknown`], so one
+/// new label never makes the details of a market unreadable.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum StepUnit {
     #[serde(rename = "POINTS")]
     /// Points (price movement units)
@@ -469,6 +481,9 @@ pub enum StepUnit {
     #[serde(rename = "pct")]
     /// Alternative representation for percentage
     Pct,
+    /// Any other unit, with IG's text
+    #[serde(untagged)]
+    Unknown(String),
 }
 
 /// A struct to handle the minStepDistance value which can be a complex object
@@ -545,11 +560,15 @@ pub struct Category {
 }
 
 /// Market status for category instruments
-#[repr(u8)]
+///
+/// A status this version does not list is kept in
+/// [`CategoryMarketStatus::Unknown`], so one new label never makes the listing
+/// unreadable.
 #[derive(
-    DebugPretty, DisplaySimple, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq, Hash,
+    DebugPretty, DisplaySimple, Clone, Serialize, Deserialize, Default, PartialEq, Eq, Hash,
 )]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[non_exhaustive]
 pub enum CategoryMarketStatus {
     /// Market is offline
     #[default]
@@ -570,6 +589,9 @@ pub enum CategoryMarketStatus {
     DealNoEdit,
     /// Market is open for trades
     Tradeable,
+    /// Any other status, with IG's text
+    #[serde(untagged)]
+    Unknown(String),
 }
 
 /// Represents an instrument within a category
@@ -592,7 +614,11 @@ pub struct CategoryInstrument {
     )]
     pub expiry: String,
     /// Type of the instrument; absent on some feeds (for example IG UK `OPTIONS`)
-    #[serde(rename = "instrumentType", default)]
+    #[serde(
+        rename = "instrumentType",
+        default,
+        deserialize_with = "crate::utils::parsing::deserialize_lenient_instrument_type_opt"
+    )]
     pub instrument_type: Option<InstrumentType>,
     /// Size of an instrument lot
     #[serde(rename = "lotSize")]
@@ -868,6 +894,44 @@ mod tests {
         let pct = StepUnit::Percentage;
         let json = serde_json::to_string(&pct).expect("serialize failed");
         assert_eq!(json, "\"PERCENTAGE\"");
+    }
+
+    #[test]
+    fn test_unlisted_labels_keep_the_row_and_the_text() {
+        let unit: StepDistance =
+            serde_json::from_str(r#"{"unit":"TICKS","value":2.0}"#).expect("unknown unit");
+        assert_eq!(unit.unit, Some(StepUnit::Unknown("TICKS".to_string())));
+
+        let row: CategoryInstrument = serde_json::from_str(
+            r#"{"epic":"A.B.C.D","instrumentType":"NEW_TYPE","marketStatus":"NEW_STATUS"}"#,
+        )
+        .expect("unknown labels");
+        assert_eq!(row.instrument_type, Some(InstrumentType::Unknown));
+        let status = CategoryMarketStatus::Unknown("NEW_STATUS".to_string());
+        assert_eq!(row.market_status, Some(status.clone()));
+        assert_eq!(
+            serde_json::to_string(&status).expect("serialize failed"),
+            "\"NEW_STATUS\""
+        );
+        assert_eq!(MarketData::from(row).market_status, "NEW_STATUS");
+
+        let absent: CategoryInstrument =
+            serde_json::from_str(r#"{"epic":"A.B.C.D","instrumentType":null}"#).expect("null type");
+        assert_eq!(absent.instrument_type, None);
+    }
+
+    #[test]
+    fn test_instrument_tells_whether_its_prices_are_streamed() {
+        let read = |extra: &str| {
+            serde_json::from_str::<Instrument>(&format!(
+                r#"{{"epic":"A.B.C.D","name":"N","expiry":"-","instrumentType":"NEW_TYPE"{extra}}}"#
+            ))
+            .expect("instrument")
+        };
+        let streamed = read(r#","streamingPricesAvailable":false"#);
+        assert_eq!(streamed.streaming_prices_available, Some(false));
+        assert_eq!(streamed.instrument_type, Some(InstrumentType::Unknown));
+        assert_eq!(read("").streaming_prices_available, None);
     }
 
     #[test]
