@@ -427,6 +427,16 @@ async fn join_tasks(tasks: &mut Vec<JoinHandle<()>>) {
     }
 }
 
+/// Adds `handle` to `tasks` and drops the ones that already finished, so a session
+/// that subscribes again and again holds only its live subscriptions.
+#[cfg(feature = "streaming")]
+async fn track_task(tasks: &mut Vec<JoinHandle<()>>, handle: JoinHandle<()>) {
+    // Added before the first await: a cancelled caller must not lose it.
+    tasks.push(handle);
+    let mut finished: Vec<_> = tasks.extract_if(.., |task| task.is_finished()).collect();
+    join_tasks(&mut finished).await;
+}
+
 /// Returns `true` if an error from the order-confirmation endpoint is transient
 /// and worth polling again.
 ///
@@ -2012,8 +2022,8 @@ pub struct StreamerClient {
     /// signal fires still observes it.
     shutdown_tx: watch::Sender<bool>,
     /// Handles for the per-subscription update -> DTO converter tasks. Each
-    /// `*_subscribe` call spawns one; `disconnect` signals and joins them so
-    /// they do not idle for the process lifetime.
+    /// `*_subscribe` call spawns one and drops the finished ones; `disconnect`
+    /// signals and joins the rest so they do not idle for the process lifetime.
     converter_tasks: Vec<JoinHandle<()>>,
     // Flags indicating whether there is at least one active subscription of
     // each kind, so `connect` can report what it is actually waiting on.
@@ -2151,7 +2161,7 @@ impl StreamerClient {
         let label = label.to_owned();
 
         let handle = tokio::spawn(convert_updates(updates, tx, shutdown, label, convert, end));
-        self.converter_tasks.push(handle);
+        track_task(&mut self.converter_tasks, handle).await;
 
         Ok(rx)
     }
@@ -2891,6 +2901,7 @@ mod tests {
 mod streaming_tests {
     use super::{
         ClosedReason, PriceEvent, StreamerClient, SubscriptionEvent, convert_updates, join_tasks,
+        track_task,
     };
     use crate::error::AppError;
     use futures::StreamExt;
@@ -3041,6 +3052,40 @@ mod streaming_tests {
     async fn test_an_ended_subscription_is_not_a_refusal() {
         let read = read_events(vec![SubscriptionEvent::Unsubscribed]).await;
         assert!(matches!(read.as_slice(), [PriceEvent::Ended]), "{read:?}");
+    }
+
+    #[tokio::test]
+    async fn test_repeated_subscriptions_keep_only_the_live_tasks() {
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let mut tasks = Vec::new();
+        let subscribe = async |tasks: &mut Vec<JoinHandle<()>>| {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let quiet = futures::stream::pending::<SubscriptionEvent>();
+            let handle = tokio::spawn(convert_updates(
+                quiet,
+                tx,
+                shutdown.clone(),
+                "price".to_string(),
+                |_| (),
+                |_| None,
+            ));
+            track_task(tasks, handle).await;
+            rx
+        };
+        let live = subscribe(&mut tasks).await;
+        for _ in 0..50 {
+            drop(subscribe(&mut tasks).await);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !tasks.last().is_some_and(JoinHandle::is_finished) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("a dropped receiver ends its task");
+        }
+        assert_eq!(tasks.len(), 2, "the live one and the last one");
+        assert!(tasks.first().is_some_and(|task| !task.is_finished()));
+        drop(live);
     }
 
     #[tokio::test]
