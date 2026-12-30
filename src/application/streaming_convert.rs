@@ -457,11 +457,11 @@ mod tests {
     }
 
     #[test]
-    fn test_price_data_from_item_update_defaults_on_unknown_dealing_flag() {
-        // An unknown dealing flag makes the pure parser fail; the `From` impl
+    fn test_price_data_from_item_update_defaults_on_malformed_number() {
+        // A malformed number makes the pure parser fail; the `From` impl
         // degrades to `PriceData::default()` while the direct fn surfaces the Err.
         let mut fields = HashMap::new();
-        fields.insert("DLG_FLAG".to_string(), Some("NOT_A_FLAG".to_string()));
+        fields.insert("BIDPRICE1".to_string(), Some("NOT_A_NUMBER".to_string()));
         let item = StreamingUpdate {
             item_name: Some("PRICE:CS.D.EURUSD.MINI.IP".to_string()),
             item_pos: 1,
@@ -475,7 +475,7 @@ mod tests {
             matches!(
                 PriceEvent::from(&item),
                 PriceEvent::Unreadable { item_name: Some(name), reason }
-                    if name == "PRICE:CS.D.EURUSD.MINI.IP" && reason.contains("NOT_A_FLAG")
+                    if name == "PRICE:CS.D.EURUSD.MINI.IP" && reason.contains("NOT_A_NUMBER")
             ),
             "the event keeps the item and the reason"
         );

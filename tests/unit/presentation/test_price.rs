@@ -10,10 +10,28 @@ fn test_dealing_flag_default() {
 }
 
 #[test]
-fn test_dealing_flag_copy() {
-    let flag = DealingFlag::Deal;
-    let copied = flag; // Copy trait
-    assert_eq!(flag, copied);
+fn test_unlisted_dealing_flag_keeps_the_prices_and_the_text() {
+    let fields = HashMap::from([
+        ("BIDPRICE1".to_string(), Some("100.5".to_string())),
+        ("DLG_FLAG".to_string(), Some("NEW_FLAG".to_string())),
+    ]);
+    let item_update = StreamingUpdate {
+        item_name: Some("PRICE:ACC:TEST".to_string()),
+        item_pos: 1,
+        is_snapshot: false,
+        fields,
+        changed_fields: HashMap::new(),
+    };
+
+    let price_data = PriceData::from(&item_update);
+    let flag = DealingFlag::Unknown("NEW_FLAG".to_string());
+    assert_eq!(price_data.fields.bid_price1, Some(100.5));
+    assert_eq!(price_data.fields.dealing_flag, Some(flag.clone()));
+    assert_eq!(serde_json::to_string(&flag).unwrap(), "\"NEW_FLAG\"");
+    assert_eq!(
+        serde_json::from_str::<DealingFlag>("\"NEW_FLAG\"").unwrap(),
+        flag
+    );
 }
 
 #[test]
@@ -392,8 +410,8 @@ fn test_price_data_from_item_update_with_net_chg_fields() {
 #[test]
 fn test_price_data_from_trait_does_not_panic_on_error() {
     let mut fields = HashMap::new();
-    // An unknown dealing flag that should cause from_item_update to return Err
-    fields.insert("DLG_FLAG".to_string(), Some("UNKNOWN_FLAG".to_string()));
+    // A malformed number that should cause from_item_update to return Err
+    fields.insert("BIDPRICE1".to_string(), Some("NOT_A_NUMBER".to_string()));
 
     let item_update = StreamingUpdate {
         item_name: Some("PRICE:ACC:TEST".to_string()),

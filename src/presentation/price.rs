@@ -4,9 +4,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// Market dealing status flags indicating trading availability
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
+///
+/// A flag this version does not list is kept in [`DealingFlag::Unknown`], so one
+/// new flag never makes the whole price update unreadable. It says nothing about
+/// whether the market can be traded.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
 #[serde(rename_all = "UPPERCASE")]
+#[non_exhaustive]
 pub enum DealingFlag {
     /// Market is closed for trading
     #[default]
@@ -27,6 +31,9 @@ pub enum DealingFlag {
     AuctionNoEdit,
     /// Market trading is suspended
     Suspend,
+    /// Any other flag, with IG's text
+    #[serde(untagged)]
+    Unknown(String),
 }
 
 /// Structure for price data received from the IG Markets API
@@ -638,13 +645,9 @@ impl PriceData {
 
         // Parse dealing flag (case-insensitive to handle potential lowercase conversion).
         // An empty string (produced when the server sends '#' for null) is treated as None.
-        let dealing_flag = match get_field("DLG_FLAG")
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_uppercase())
-            .as_deref()
-        {
+        let flag = get_field("DLG_FLAG");
+        let flag = flag.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let dealing_flag = match flag.map(str::to_uppercase).as_deref() {
             Some("CLOSED") => Some(DealingFlag::Closed),
             Some("CALL") => Some(DealingFlag::Call),
             Some("DEAL") => Some(DealingFlag::Deal),
@@ -654,8 +657,7 @@ impl PriceData {
             Some("AUCTION") => Some(DealingFlag::Auction),
             Some("AUCTIONNOEDIT") => Some(DealingFlag::AuctionNoEdit),
             Some("SUSPEND") => Some(DealingFlag::Suspend),
-            Some(unknown) => return Err(format!("Unknown dealing flag: {unknown}")),
-            None => None,
+            _ => flag.map(|text| DealingFlag::Unknown(text.to_string())),
         };
 
         Ok(PriceFields {

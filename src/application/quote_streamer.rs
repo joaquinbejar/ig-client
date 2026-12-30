@@ -1447,12 +1447,15 @@ mod tests {
         ]);
         assert!(StreamQuote::try_from_streaming_update("IX.D.FTSE.DAILY.IP", &bad_bid).is_err());
 
-        // 3) Unknown dealing flag is rejected.
-        let bad_flag = make_update(&[
+        // 3) An unlisted dealing flag keeps the prices and IG's text.
+        let new_flag = make_update(&[
             ("BIDPRICE1", Some("100.5")),
             ("DLG_FLAG", Some("UNKNOWN_FLAG")),
         ]);
-        assert!(StreamQuote::try_from_streaming_update("IX.D.FTSE.DAILY.IP", &bad_flag).is_err());
+        let q = StreamQuote::try_from_streaming_update("IX.D.FTSE.DAILY.IP", &new_flag)
+            .expect("unlisted flag");
+        assert_eq!(q.bid, Some(100.5));
+        assert_eq!(q.dealing_flag.as_deref(), Some("UNKNOWN_FLAG"));
 
         // 4) Explicit null bid clears bid to None while keeping offer.
         let cleared_bid = make_update(&[

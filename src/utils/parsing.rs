@@ -439,6 +439,18 @@ where
     })
 }
 
+/// Like [`deserialize_lenient_instrument_type`], with `null` and absent as `None`.
+pub(crate) fn deserialize_lenient_instrument_type_opt<'de, D>(
+    deserializer: D,
+) -> Result<Option<InstrumentType>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    lenient_value(deserializer)?
+        .map(|value| deserialize_lenient_instrument_type(value).map_err(serde::de::Error::custom))
+        .transpose()
+}
+
 /// Default for an absent `instrumentType`: [`InstrumentType::Unknown`].
 pub(crate) const fn default_instrument_type() -> InstrumentType {
     InstrumentType::Unknown

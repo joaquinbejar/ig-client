@@ -82,6 +82,7 @@ fn multiple_market_details_response_helpers_and_display() {
         limited_risk_premium: None,
         news_code: None,
         chart_code: None,
+        streaming_prices_available: None,
     };
     let snapshot = MarketSnapshot {
         market_status: "TRADEABLE".into(),
