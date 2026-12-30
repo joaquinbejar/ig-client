@@ -13,7 +13,7 @@
 //! - Automatic re-authentication when tokens expire
 
 use crate::application::config::Config;
-use crate::application::http::{Pacing, make_http_request_with_account};
+use crate::application::http::{LastUnauthorized, Pacing, send_paced};
 use crate::application::rate_limiter::RateLimiter;
 use crate::constants::USER_AGENT;
 use crate::error::{AppError, AuthError};
@@ -230,9 +230,26 @@ pub struct Auth {
     /// Budget shared with every other key of the account, charged on each
     /// `/session` call just as it is on data requests: IG counts a login too.
     account_limiter: Option<RateLimiter>,
+    last_unauthorized: LastUnauthorized,
 }
 
 impl Auth {
+    /// The `errorCode` of the last 401 that this `Auth`, or a request made with its
+    /// session, returned as [`AppError::Unauthorized`]; `None` when there was none or
+    /// it carried no code.
+    ///
+    /// It tells wrong credentials from a session token that is no longer valid. Read
+    /// it right after the error: a later 401 replaces it, and a success does not
+    /// clear it.
+    #[must_use]
+    pub fn last_unauthorized_code(&self) -> Option<String> {
+        self.last_unauthorized.get().and_then(|(_, code)| code)
+    }
+
+    pub(crate) fn last_unauthorized(&self) -> &LastUnauthorized {
+        &self.last_unauthorized
+    }
+
     /// Creates a new Auth instance, returning an error if the HTTP client
     /// cannot be constructed.
     ///
@@ -305,6 +322,7 @@ impl Auth {
             selected_account: Arc::new(StdMutex::new(initial_account)),
             rate_limiter,
             account_limiter: None,
+            last_unauthorized: LastUnauthorized::default(),
         })
     }
 
@@ -418,7 +436,7 @@ impl Auth {
             key: &self.rate_limiter,
             account: account_limiter.or(self.account_limiter.as_ref()),
         };
-        let response = make_http_request_with_account(
+        let response = send_paced(
             &self.client,
             pacing,
             Method::GET,
@@ -426,6 +444,8 @@ impl Auth {
             headers,
             &None::<serde_json::Value>,
             RetryConfig::default(),
+            false,
+            Some(&self.last_unauthorized),
         )
         .await?;
         let header = |name: &str| {
@@ -631,7 +651,7 @@ impl Auth {
             ("Version", "2"),
         ];
 
-        let response = make_http_request_with_account(
+        let response = send_paced(
             &self.client,
             self.pacing(),
             Method::POST,
@@ -639,6 +659,8 @@ impl Auth {
             headers,
             &Some(body),
             RetryConfig::default(),
+            false,
+            Some(&self.last_unauthorized),
         )
         .await?;
 
@@ -724,7 +746,7 @@ impl Auth {
             ("Version", "3"),
         ];
 
-        let response = make_http_request_with_account(
+        let response = send_paced(
             &self.client,
             self.pacing(),
             Method::POST,
@@ -732,6 +754,8 @@ impl Auth {
             headers,
             &Some(body),
             RetryConfig::default(),
+            false,
+            Some(&self.last_unauthorized),
         )
         .await?;
 
@@ -810,7 +834,7 @@ impl Auth {
     ///
     /// It cannot loop back through the 401 handler: [`login`](Self::login) issues
     /// its HTTP requests through
-    /// [`make_http_request_with_account`] directly, not
+    /// [`send_paced`] directly, not
     /// through the [`HttpClient`](crate::application::http::HttpClient) refresh-and-replay
     /// path, so a 401 encountered *during* login surfaces as a typed error rather
     /// than recursing into `force_refresh`.
@@ -1063,7 +1087,7 @@ impl Auth {
             headers.push(("X-SECURITY-TOKEN", x_security_token.as_str()));
         }
 
-        let response = make_http_request_with_account(
+        let response = send_paced(
             &self.client,
             self.pacing(),
             Method::PUT,
@@ -1071,6 +1095,8 @@ impl Auth {
             headers,
             &Some(body),
             RetryConfig::default(),
+            false,
+            Some(&self.last_unauthorized),
         )
         .await?;
 
@@ -1201,7 +1227,7 @@ impl Auth {
             }
         }
 
-        match make_http_request_with_account(
+        match send_paced(
             &self.client,
             self.pacing(),
             Method::DELETE,
@@ -1209,6 +1235,8 @@ impl Auth {
             headers,
             &None::<()>,
             RetryConfig::default(),
+            false,
+            Some(&self.last_unauthorized),
         )
         .await
         {

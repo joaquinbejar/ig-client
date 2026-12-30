@@ -25,7 +25,7 @@ use serde::de::DeserializeOwned;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, error, warn};
@@ -144,6 +144,24 @@ fn ig_error_code(body: &str) -> Option<String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
     plausible.then(|| code.to_string())
+}
+
+/// IG's code in the last 401 that became [`AppError::Unauthorized`], with its time;
+/// `None` inside when that answer carried none.
+#[derive(Default)]
+pub(crate) struct LastUnauthorized(StdMutex<Option<(Instant, Option<String>)>>);
+
+impl LastUnauthorized {
+    fn record(&self, code: Option<String>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), code));
+    }
+
+    pub(crate) fn get(&self) -> Option<(Instant, Option<String>)> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
 }
 
 /// The two budgets every physical request has to pass.
@@ -1135,7 +1153,7 @@ impl HttpClient {
             RequestPolicy::Standard => &self.http_client,
             RequestPolicy::SingleAttempt => &self.single_attempt_client,
         };
-        make_http_request_paced(
+        send_paced(
             transport,
             Pacing {
                 key: &slot.rate_limiter,
@@ -1147,6 +1165,7 @@ impl HttpClient {
             body,
             retry,
             true,
+            Some(slot.auth.last_unauthorized()),
         )
         .await
     }
@@ -1321,6 +1340,21 @@ impl HttpClient {
             Some(err) => Err(err),
             None => Ok(()),
         }
+    }
+
+    /// The `errorCode` of the last 401 that a request or login of any key of this
+    /// client returned as [`AppError::Unauthorized`]; `None` when there was none or
+    /// it carried no code.
+    ///
+    /// Read it right after the error: with concurrent requests a later 401 replaces
+    /// it, and a success does not clear it.
+    #[must_use]
+    pub fn last_unauthorized_code(&self) -> Option<String> {
+        self.pool
+            .iter()
+            .filter_map(|slot| slot.auth.last_unauthorized().get())
+            .max_by_key(|(at, _)| *at)
+            .and_then(|(_, code)| code)
     }
 
     /// Gets Auth reference
@@ -1596,6 +1630,33 @@ pub async fn make_http_request_paced<B: Serialize>(
     retry_config: RetryConfig,
     reserved: bool,
 ) -> Result<Response, AppError> {
+    send_paced(
+        client,
+        pacing,
+        method,
+        url,
+        headers,
+        body,
+        retry_config,
+        reserved,
+        None,
+    )
+    .await
+}
+
+/// [`make_http_request_paced`], which also keeps in `unauthorized` the code of a 401.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_paced<B: Serialize>(
+    client: &Client,
+    pacing: Pacing<'_>,
+    method: Method,
+    url: &str,
+    headers: Vec<(&str, &str)>,
+    body: &Option<B>,
+    retry_config: RetryConfig,
+    reserved: bool,
+    unauthorized: Option<&LastUnauthorized>,
+) -> Result<Response, AppError> {
     let rate_limiter = pacing.key;
     let max_retries = retry_config.max_retries();
 
@@ -1697,7 +1758,15 @@ pub async fn make_http_request_paced<B: Serialize>(
                     // Surface to the caller so it can refresh the token and replay.
                     return Err(AppError::OAuthTokenExpired);
                 }
-                error!(status = ?status, "unauthorized");
+                let error_code = ig_error_code(&body_text);
+                error!(
+                    status = ?status,
+                    error_code = error_code.as_deref().unwrap_or("-"),
+                    "unauthorized"
+                );
+                if let Some(unauthorized) = unauthorized {
+                    unauthorized.record(error_code);
+                }
                 return Err(AppError::Unauthorized);
             }
             other => match classify_status(other) {
