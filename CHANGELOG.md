@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.23.1] - 2026-12-30
+
+### Fixed
+
+- `StreamerClient` drops the task of a finished subscription when the next one is
+  made. It kept every one until `disconnect`, so a session that subscribes again
+  and again grew for its whole life.
+
 ## [0.23.0] - 2026-12-30
 
 ### Added
