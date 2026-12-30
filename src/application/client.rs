@@ -610,6 +610,15 @@ impl Client {
         self.http_client.config()
     }
 
+    /// The `errorCode` of the last 401 returned as [`AppError::Unauthorized`].
+    ///
+    /// Delegates to [`HttpClient::last_unauthorized_code`], which says when it is
+    /// `None` and when to read it.
+    #[must_use]
+    pub fn last_unauthorized_code(&self) -> Option<String> {
+        self.http_client.last_unauthorized_code()
+    }
+
     /// Switches every subsequent request to a different trading account.
     ///
     /// Delegates to [`HttpClient::switch_account`]. A service holding one client

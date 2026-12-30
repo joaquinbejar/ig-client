@@ -268,6 +268,76 @@ async fn test_login_v2_returns_session_with_cst_and_security_token() {
     assert_eq!(session.api_version, 2);
 }
 
+/// The code of a refused login is kept, on `Auth` and on the client, and one without a
+/// body does not leave the code of an earlier one.
+#[tokio::test]
+async fn test_a_refused_login_keeps_the_error_code_of_ig() {
+    const CODE: &str = "error.security.invalid-details";
+    for version in [2, 3] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/session"))
+            .respond_with(
+                ResponseTemplate::new(401)
+                    .set_body_raw(format!(r#"{{"errorCode":"{CODE}"}}"#), "application/json"),
+            )
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/session"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        let auth = Auth::try_new(Arc::new(test_config(&server.uri(), version)))
+            .expect("auth construction should succeed");
+        let client = HttpClient::new_lazy(test_config(&server.uri(), version))
+            .expect("client construction should succeed");
+        assert_eq!(auth.last_unauthorized_code(), None);
+        assert!(matches!(auth.login().await, Err(AppError::Unauthorized)));
+        assert_eq!(auth.last_unauthorized_code().as_deref(), Some(CODE));
+        assert!(matches!(
+            client.get_session().await,
+            Err(AppError::Unauthorized)
+        ));
+        assert_eq!(client.last_unauthorized_code().as_deref(), Some(CODE));
+
+        assert!(matches!(auth.login().await, Err(AppError::Unauthorized)));
+        assert_eq!(auth.last_unauthorized_code(), None, "it had no body");
+    }
+}
+
+/// The code of a request that IG refuses after a login is kept too.
+#[tokio::test]
+async fn test_a_refused_request_keeps_the_error_code_of_ig() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/session"))
+        .respond_with(
+            json_ok(V2_BODY)
+                .insert_header("CST", "FAKE-CST")
+                .insert_header("X-SECURITY-TOKEN", "FAKE-XST"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/accounts"))
+        .respond_with(ResponseTemplate::new(401).set_body_raw(
+            r#"{"errorCode":"error.security.client-token-invalid"}"#,
+            "application/json",
+        ))
+        .mount(&server)
+        .await;
+    let client = HttpClient::new_lazy(test_config(&server.uri(), 2))
+        .expect("client construction should succeed");
+    let answer: Result<serde_json::Value, AppError> = client.get("accounts", Some(1)).await;
+    assert!(matches!(answer, Err(AppError::Unauthorized)));
+    assert_eq!(
+        client.last_unauthorized_code().as_deref(),
+        Some("error.security.client-token-invalid")
+    );
+}
+
 #[tokio::test]
 async fn test_login_v2_missing_cst_header_yields_missing_session_token() {
     let server = MockServer::start().await;

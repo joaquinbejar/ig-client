@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [0.24.1] - 2026-12-30
+
+### Added
+
+- `last_unauthorized_code` on `Client`, `HttpClient` and `Auth`: IG's `errorCode` in the
+  last 401 returned as `AppError::Unauthorized`. It tells wrong credentials from a session
+  token that is no longer valid. The error itself does not change (#175).
+
+### Fixed
+
+- The log of a 401 says its `errorCode`, as the log of a 403 does. The body is never
+  logged (#175).
+
 ## [0.24.0] - 2026-12-30
 
 ### Added
