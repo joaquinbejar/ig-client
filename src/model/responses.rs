@@ -1173,7 +1173,7 @@ pub struct SinglePositionResponse {
 mod tests {
     use super::*;
     use crate::model::auth::{SessionResponse, V3Response};
-    use crate::presentation::account::ActivityType;
+    use crate::presentation::account::{ActionType, ActivityStatus, ActivityType};
 
     /// Round-trips a DTO through `serialize -> deserialize` and returns the
     /// re-parsed value. The DTOs under test do not all derive `PartialEq`, so
@@ -1379,7 +1379,7 @@ mod tests {
         let act = &resp.activities[0];
         assert_eq!(act.deal_id.as_deref(), Some("DIFAKEACT1"));
         assert_eq!(act.activity_type, ActivityType::Position);
-        assert_eq!(act.status, Some(Status::Accepted));
+        assert_eq!(act.status, Some(ActivityStatus::Accepted));
         assert!(resp.metadata.is_some());
 
         let re = roundtrip(&resp);
@@ -1388,6 +1388,92 @@ mod tests {
             re.activities[0].deal_reference.as_deref(),
             Some("REFFAKEACT1")
         );
+    }
+
+    /// Every label IG's reference lists for `GET /history/activity` version 3.
+    #[test]
+    fn test_activity_labels_of_the_reference_are_read_and_written_back() {
+        for label in ["EDIT_STOP_AND_LIMIT", "POSITION", "SYSTEM", "WORKING_ORDER"] {
+            let value: ActivityType = serde_json::from_value(label.into()).expect("type");
+            assert!(!matches!(value, ActivityType::Unknown(_)), "{label}");
+            assert_eq!(serde_json::to_value(value).expect("type"), label);
+        }
+        for label in ["ACCEPTED", "REJECTED", "UNKNOWN"] {
+            let value: ActivityStatus = serde_json::from_value(label.into()).expect("status");
+            assert_eq!(serde_json::to_value(value).expect("status"), label);
+        }
+        for label in [
+            "LIMIT_ORDER_AMENDED",
+            "LIMIT_ORDER_DELETED",
+            "LIMIT_ORDER_FILLED",
+            "LIMIT_ORDER_OPENED",
+            "LIMIT_ORDER_ROLLED",
+            "POSITION_CLOSED",
+            "POSITION_DELETED",
+            "POSITION_OPENED",
+            "POSITION_PARTIALLY_CLOSED",
+            "POSITION_ROLLED",
+            "STOP_LIMIT_AMENDED",
+            "STOP_ORDER_AMENDED",
+            "STOP_ORDER_DELETED",
+            "STOP_ORDER_FILLED",
+            "STOP_ORDER_OPENED",
+            "STOP_ORDER_ROLLED",
+            "WORKING_ORDER_DELETED",
+        ] {
+            let value: ActionType = serde_json::from_value(label.into()).expect("action");
+            assert!(!matches!(value, ActionType::Unknown(_)), "{label}");
+            assert_eq!(serde_json::to_value(value).expect("action"), label);
+        }
+        assert_eq!(
+            serde_json::from_str::<ActionType>("\"UNKNOWN\"").expect("action"),
+            ActionType::Unknown("UNKNOWN".to_string())
+        );
+    }
+
+    #[test]
+    fn test_an_activity_with_unlisted_labels_keeps_their_text_and_the_rest_of_its_page() {
+        let json = r#"{
+            "activities": [
+                {
+                    "date": "2025-07-01T09:00:00",
+                    "type": "NEW_TYPE",
+                    "status": "NEW_STATUS",
+                    "details": {
+                        "actions": [{ "actionType": "NEW_ACTION", "affectedDealId": "DIFAKE1" }]
+                    }
+                },
+                {
+                    "date": "2025-07-01T09:00:01",
+                    "type": "POSITION",
+                    "status": "ACCEPTED",
+                    "details": { "actions": null }
+                }
+            ],
+            "metadata": { "paging": { "size": 50, "next": null } }
+        }"#;
+
+        let resp: AccountActivityResponse = serde_json::from_str(json).expect("deserialize failed");
+        let re = roundtrip(&resp);
+        for page in [&resp, &re] {
+            assert_eq!(page.activities.len(), 2);
+            let first = &page.activities[0];
+            assert_eq!(
+                first.activity_type,
+                ActivityType::Unknown("NEW_TYPE".to_string())
+            );
+            assert_eq!(
+                first.status,
+                Some(ActivityStatus::Unknown("NEW_STATUS".to_string()))
+            );
+            let actions = &first.details.as_ref().expect("details").actions;
+            assert_eq!(
+                actions[0].action_type,
+                ActionType::Unknown("NEW_ACTION".to_string())
+            );
+            let second = page.activities[1].details.as_ref().expect("details");
+            assert!(second.actions.is_empty());
+        }
     }
 
     #[test]

@@ -79,7 +79,7 @@ pub use crate::application::quote_streamer::{DEFAULT_QUOTE_CAPACITY, QuoteStream
 // The seam between `lightstreamer-rs` and the presentation DTOs: implement
 // `From<&StreamingUpdate>` to plug your own type into `Listener<T>`.
 #[cfg(feature = "streaming")]
-pub use crate::application::streaming_convert::StreamingUpdate;
+pub use crate::application::streaming_convert::{PriceEvent, StreamingUpdate};
 
 // Error handling
 pub use crate::error::AppError;

@@ -14,7 +14,7 @@ use crate::application::interfaces::order::OrderService;
 use crate::application::interfaces::sentiment::SentimentService;
 use crate::application::interfaces::watchlist::WatchlistService;
 #[cfg(feature = "streaming")]
-use crate::application::streaming_convert::StreamingUpdate;
+use crate::application::streaming_convert::{PriceEvent, StreamingUpdate};
 use crate::error::AppError;
 use crate::model::requests::{
     AddToWatchlistRequest, CloseCostsRequest, CreateWatchlistRequest, EditCostsRequest,
@@ -59,7 +59,7 @@ use futures::StreamExt;
 #[cfg(feature = "streaming")]
 use lightstreamer_rs::{
     Client as LsClient, ClientConfig, ClosedReason, Continuity, Credentials, FieldSchema,
-    ItemGroup, ServerAddress, SessionEvent, SessionEvents, Snapshot, Subscription,
+    ItemGroup, ServerAddress, ServerError, SessionEvent, SessionEvents, Snapshot, Subscription,
     SubscriptionEvent, SubscriptionMode,
 };
 use reqwest::{Method, StatusCode};
@@ -2126,69 +2126,31 @@ impl StreamerClient {
         T: Send + 'static,
         C: Fn(&StreamingUpdate) -> T + Send + 'static,
     {
+        self.subscribe_with_end(subscription, label, convert, |_| None)
+            .await
+    }
+
+    /// Like [`subscribe_and_convert`](Self::subscribe_and_convert), with a last value
+    /// made by `end` when IG ends the subscription (`Some` cause when it refused it).
+    async fn subscribe_with_end<T, C, E>(
+        &mut self,
+        subscription: Subscription,
+        label: &str,
+        convert: C,
+        end: E,
+    ) -> Result<mpsc::UnboundedReceiver<T>, AppError>
+    where
+        T: Send + 'static,
+        C: Fn(&StreamingUpdate) -> T + Send + 'static,
+        E: Fn(Option<&ServerError>) -> Option<T> + Send + 'static,
+    {
         let updates = self.ensure_session().await?.subscribe(subscription).await?;
 
         let (tx, rx) = mpsc::unbounded_channel();
-        let mut shutdown = self.shutdown_tx.subscribe();
+        let shutdown = self.shutdown_tx.subscribe();
         let label = label.to_owned();
 
-        let handle = tokio::spawn(async move {
-            let mut updates = updates;
-            loop {
-                let event = tokio::select! {
-                    _ = shutdown.changed() => {
-                        debug!(subscription = %label, "converter stopped by shutdown signal");
-                        return;
-                    }
-                    event = updates.next() => event,
-                };
-
-                let Some(event) = event else {
-                    debug!(subscription = %label, "converter stopped: subscription stream closed");
-                    return;
-                };
-
-                match event {
-                    SubscriptionEvent::Update(update) => {
-                        let data = convert(&StreamingUpdate::from(update.as_ref()));
-                        if tx.send(data).is_err() {
-                            debug!(subscription = %label, "converter stopped: receiver dropped");
-                            return;
-                        }
-                    }
-                    SubscriptionEvent::Activated {
-                        item_count,
-                        field_count,
-                        ..
-                    } => info!(
-                        subscription = %label,
-                        item_count,
-                        field_count,
-                        "subscription started"
-                    ),
-                    // Terminal for this subscription. The server's own code and
-                    // message; never a credential.
-                    SubscriptionEvent::Rejected(e) => {
-                        error!(subscription = %label, error = %e, "IG refused the subscription");
-                        return;
-                    }
-                    SubscriptionEvent::Unsubscribed => {
-                        info!(subscription = %label, "subscription ended");
-                        return;
-                    }
-                    SubscriptionEvent::Overflow {
-                        item_index,
-                        dropped_count,
-                    } => warn!(
-                        subscription = %label,
-                        item_index,
-                        dropped_count,
-                        "IG dropped updates for this item"
-                    ),
-                    other => debug!(subscription = %label, event = ?other, "subscription event"),
-                }
-            }
-        });
+        let handle = tokio::spawn(convert_updates(updates, tx, shutdown, label, convert, end));
         self.converter_tasks.push(handle);
 
         Ok(rx)
@@ -2345,13 +2307,67 @@ impl StreamerClient {
         epics: Vec<String>,
         fields: HashSet<StreamingPriceField>,
     ) -> Result<mpsc::UnboundedReceiver<PriceData>, AppError> {
+        let epic_count = epics.len();
+        let subscription = self.price_subscription(epics, &fields)?;
+        let receiver = self
+            .subscribe_and_convert(subscription, "price", |update| PriceData::from(update))
+            .await?;
+        self.price_subscribed(epic_count);
+        Ok(receiver)
+    }
+
+    /// Subscribes to price data like [`price_subscribe`](Self::price_subscribe), and also
+    /// reports what that one hides: an update that does not parse, with the reason, and
+    /// the end of the subscription, with IG's code and message when IG refused it.
+    ///
+    /// [`PriceEvent::Refused`] and [`PriceEvent::Ended`] are the last event of the
+    /// receiver. One refused EPIC ends the whole subscription, so subscribe one EPIC per
+    /// call to know which one it was. A receiver that closes without either lost its
+    /// session or was stopped by [`disconnect`](Self::disconnect).
+    ///
+    /// # Errors
+    ///
+    /// Same as [`price_subscribe`](Self::price_subscribe).
+    pub async fn price_events(
+        &mut self,
+        epics: Vec<String>,
+        fields: HashSet<StreamingPriceField>,
+    ) -> Result<mpsc::UnboundedReceiver<PriceEvent>, AppError> {
+        let epic_count = epics.len();
+        let subscription = self.price_subscription(epics, &fields)?;
         let account_id = self.account_id.clone();
+        let receiver = self
+            .subscribe_with_end(
+                subscription,
+                "price",
+                |update| PriceEvent::from(update),
+                move |refusal| Some(PriceEvent::end(refusal, &account_id)),
+            )
+            .await?;
+        self.price_subscribed(epic_count);
+        Ok(receiver)
+    }
+
+    fn price_subscribed(&mut self, epic_count: usize) {
+        self.has_price_stream_subs = true;
+        info!(
+            account_id = %crate::utils::id::mask_account_id(&self.account_id),
+            "Price subscription created for {epic_count} instruments"
+        );
+    }
+
+    fn price_subscription(
+        &self,
+        epics: Vec<String>,
+        fields: &HashSet<StreamingPriceField>,
+    ) -> Result<Subscription, AppError> {
+        let account_id = &self.account_id;
         let epic_count = epics.len();
         let items: Vec<String> = epics
             .into_iter()
             .map(|epic| format!("PRICE:{account_id}:{epic}"))
             .collect();
-        let field_names = get_streaming_price_fields(&fields);
+        let field_names = get_streaming_price_fields(fields);
 
         // Not the items themselves: each one carries the account id.
         debug!(epic_count, ?field_names, "Pricing subscription shape");
@@ -2363,24 +2379,13 @@ impl StreamerClient {
             std::env::var("IG_PRICING_ADAPTER").unwrap_or_else(|_| "Pricing".to_string());
         debug!(adapter = %pricing_adapter, "Using Pricing data adapter");
 
-        let subscription = Subscription::new(
+        Ok(Subscription::new(
             SubscriptionMode::Merge,
             ItemGroup::from_items(items)?,
             FieldSchema::from_fields(field_names)?,
         )
         .with_data_adapter(pricing_adapter)
-        .with_snapshot(Snapshot::On);
-
-        let receiver = self
-            .subscribe_and_convert(subscription, "price", |update| PriceData::from(update))
-            .await?;
-        self.has_price_stream_subs = true;
-
-        info!(
-            account_id = %crate::utils::id::mask_account_id(&account_id),
-            "Price subscription created for {epic_count} instruments"
-        );
-        Ok(receiver)
+        .with_snapshot(Snapshot::On))
     }
 
     /// Subscribes to chart data updates for the specified instruments and scale.
@@ -2694,6 +2699,89 @@ async fn wait_for_shutdown(signal: Option<Arc<Notify>>) {
     }
 }
 
+/// Turns the events of one subscription into decoded DTOs until the shutdown signal,
+/// the end of the stream or the drop of the receiver. It owns the stream: returning
+/// unsubscribes. `end` makes a last value when IG refused or ended the subscription.
+#[cfg(feature = "streaming")]
+async fn convert_updates<S, T, C, E>(
+    mut updates: S,
+    tx: mpsc::UnboundedSender<T>,
+    mut shutdown: watch::Receiver<bool>,
+    label: String,
+    convert: C,
+    end: E,
+) where
+    S: futures::Stream<Item = SubscriptionEvent> + Unpin,
+    C: Fn(&StreamingUpdate) -> T,
+    E: Fn(Option<&ServerError>) -> Option<T>,
+{
+    loop {
+        let event = tokio::select! {
+            _ = shutdown.changed() => {
+                debug!(subscription = %label, "converter stopped by shutdown signal");
+                return;
+            }
+            // Without this the subscription would stay open until its next update.
+            () = tx.closed() => {
+                debug!(subscription = %label, "converter stopped: receiver dropped");
+                return;
+            }
+            event = updates.next() => event,
+        };
+
+        let Some(event) = event else {
+            debug!(subscription = %label, "converter stopped: subscription stream closed");
+            return;
+        };
+
+        match event {
+            SubscriptionEvent::Update(update) => {
+                let data = convert(&StreamingUpdate::from(update.as_ref()));
+                if tx.send(data).is_err() {
+                    debug!(subscription = %label, "converter stopped: receiver dropped");
+                    return;
+                }
+            }
+            SubscriptionEvent::Activated {
+                item_count,
+                field_count,
+                ..
+            } => info!(
+                subscription = %label,
+                item_count,
+                field_count,
+                "subscription started"
+            ),
+            // Terminal for this subscription. The server's own code and
+            // message; never a credential.
+            SubscriptionEvent::Rejected(e) => {
+                error!(subscription = %label, error = %e, "IG refused the subscription");
+                if let Some(last) = end(Some(&e)) {
+                    let _ = tx.send(last);
+                }
+                return;
+            }
+            SubscriptionEvent::Unsubscribed => {
+                info!(subscription = %label, "subscription ended");
+                if let Some(last) = end(None) {
+                    let _ = tx.send(last);
+                }
+                return;
+            }
+            SubscriptionEvent::Overflow {
+                item_index,
+                dropped_count,
+            } => warn!(
+                subscription = %label,
+                item_index,
+                dropped_count,
+                "IG dropped updates for this item"
+            ),
+            other => debug!(subscription = %label, event = ?other, "subscription event"),
+        }
+    }
+}
+
 #[cfg(feature = "streaming")]
 impl Drop for StreamerClient {
     /// Signals and then abandons any converter task that
@@ -2801,11 +2889,14 @@ mod tests {
 // attributes.
 #[cfg(all(test, feature = "streaming"))]
 mod streaming_tests {
-    use super::{ClosedReason, StreamerClient, join_tasks};
+    use super::{
+        ClosedReason, PriceEvent, StreamerClient, SubscriptionEvent, convert_updates, join_tasks,
+    };
     use crate::error::AppError;
+    use futures::StreamExt;
     use lightstreamer_rs::ServerError;
     use std::time::Duration;
-    use tokio::sync::watch;
+    use tokio::sync::{mpsc, watch};
     use tokio::task::JoinHandle;
 
     // --- Terminal close classification -------------------------------------
@@ -2890,6 +2981,66 @@ mod streaming_tests {
         let joined = tokio::time::timeout(Duration::from_secs(1), join_tasks(&mut tasks)).await;
         assert!(joined.is_ok(), "converters did not observe the shutdown");
         assert!(tasks.is_empty(), "join_tasks must drain the list");
+    }
+
+    #[tokio::test]
+    async fn test_dropping_the_receiver_ends_a_quiet_subscription() {
+        let (tx, rx) = mpsc::unbounded_channel::<()>();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        // A subscription that never delivers another event.
+        let quiet = futures::stream::pending::<SubscriptionEvent>();
+        let converter = tokio::spawn(convert_updates(
+            quiet,
+            tx,
+            shutdown,
+            "price".to_string(),
+            |_| (),
+            |_| None,
+        ));
+        drop(rx);
+        let ended = tokio::time::timeout(Duration::from_secs(1), converter).await;
+        assert!(
+            matches!(ended, Ok(Ok(()))),
+            "the subscription outlived its receiver"
+        );
+    }
+
+    /// The events one subscription hands to its reader until it ends.
+    async fn read_events(events: Vec<SubscriptionEvent>) -> Vec<PriceEvent> {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let live = futures::stream::iter(events).chain(futures::stream::pending());
+        convert_updates(
+            live,
+            tx,
+            shutdown,
+            "price".to_string(),
+            |update| PriceEvent::from(update),
+            |refusal| Some(PriceEvent::end(refusal, "ABC12")),
+        )
+        .await;
+        let mut read = Vec::new();
+        while let Some(event) = rx.recv().await {
+            read.push(event);
+        }
+        read
+    }
+
+    #[tokio::test]
+    async fn test_a_refused_subscription_tells_its_code_without_the_account() {
+        let refusal = ServerError::new(21, "Invalid group: PRICE:ABC12:UA.D.AAPL.CASH.IP");
+        let read = read_events(vec![SubscriptionEvent::Rejected(refusal)]).await;
+        let [PriceEvent::Refused { code, message }] = read.as_slice() else {
+            panic!("one refusal expected, got {read:?}");
+        };
+        assert_eq!(*code, 21);
+        assert_eq!(message, "Invalid group: PRICE:***:UA.D.AAPL.CASH.IP");
+    }
+
+    #[tokio::test]
+    async fn test_an_ended_subscription_is_not_a_refusal() {
+        let read = read_events(vec![SubscriptionEvent::Unsubscribed]).await;
+        assert!(matches!(read.as_slice(), [PriceEvent::Ended]), "{read:?}");
     }
 
     #[tokio::test]

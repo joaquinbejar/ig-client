@@ -1,5 +1,37 @@
 # Changelog
 
+## [Unreleased]
+
+## [0.23.0] - 2026-12-30
+
+### Added
+
+- `StreamerClient::price_events` subscribes like `price_subscribe` and yields
+  `PriceEvent`: the updates, an update that does not parse with its field and
+  value, and the end of the subscription with IG's code and message when IG
+  refused it. `price_subscribe` hides all three behind an empty update or a
+  closed receiver; its behaviour does not change.
+
+### Changed (breaking)
+
+- `ActivityType` and `ActionType` keep a label they do not list in
+  `Unknown(String)` instead of failing the page of activity that carries it.
+  They serialize back to IG's text, are `#[non_exhaustive]` and are no longer
+  `Copy`. `ActionType::Unknown` had no text before.
+- `Activity::status` is an `Option<ActivityStatus>` (`Accepted`, `Rejected`,
+  `Unknown(String)`) instead of an `Option<Status>`. `Status` keeps refusing
+  unknown labels: order confirmations and trade updates are read with it.
+
+### Fixed
+
+- `ActionType::LimitOrderAmended` and the activity status `UNKNOWN`, both in
+  IG's reference for `GET /history/activity`, are read. Either one made the
+  whole page of up to 500 activities undecodable.
+- `actions: null` in the details of an activity is an empty list.
+- Dropping the receiver of a `StreamerClient` subscription unsubscribes at once.
+  It used to wait for the next update, so a quiet instrument kept its place in
+  IG's limit of streamed instruments.
+
 ## [0.22.1] - 2026-12-17
 
 ### Fixed

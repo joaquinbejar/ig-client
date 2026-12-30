@@ -34,7 +34,7 @@ use crate::presentation::account::AccountData;
 use crate::presentation::chart::ChartData;
 use crate::presentation::price::PriceData;
 use crate::presentation::trade::TradeData;
-use lightstreamer_rs::{FieldValue, ItemUpdate};
+use lightstreamer_rs::{FieldValue, ItemUpdate, ServerError};
 use pretty_simple_display::{DebugPretty, DisplaySimple};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -132,6 +132,63 @@ impl From<&StreamingUpdate> for PriceData {
             tracing::warn!(error = %e, "failed to convert streaming update to PriceData, returning default");
             PriceData::default()
         })
+    }
+}
+
+/// What a price subscription delivers, its failures included. See
+/// [`StreamerClient::price_events`](crate::application::client::StreamerClient::price_events).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum PriceEvent {
+    /// New values of one item.
+    Update(Box<PriceData>),
+    /// IG sent an update with a value that does not parse. The subscription goes on.
+    Unreadable {
+        /// Item name the subscription declared; it carries the account.
+        item_name: Option<String>,
+        /// The field and the value that did not parse.
+        reason: String,
+    },
+    /// IG refused the subscription. No event follows.
+    Refused {
+        /// Lightstreamer code; 0 or below is IG's own.
+        code: i64,
+        /// Text of the server, which may be empty, without the account.
+        message: String,
+    },
+    /// IG ended the subscription without a reason. No event follows.
+    Ended,
+}
+
+impl PriceEvent {
+    /// The last event of a subscription IG refused or ended.
+    pub(crate) fn end(refusal: Option<&ServerError>, account_id: &str) -> Self {
+        refusal.map_or(Self::Ended, |cause| Self::Refused {
+            code: cause.code(),
+            message: if account_id.is_empty() {
+                cause.message().to_owned()
+            } else {
+                cause.message().replace(account_id, "***")
+            },
+        })
+    }
+}
+
+impl From<&StreamingUpdate> for PriceEvent {
+    fn from(update: &StreamingUpdate) -> Self {
+        match PriceData::from_fields(
+            update.item_name.as_deref(),
+            update.item_pos,
+            update.is_snapshot,
+            &update.fields,
+            &update.changed_fields,
+        ) {
+            Ok(data) => Self::Update(Box::new(data)),
+            Err(reason) => Self::Unreadable {
+                item_name: update.item_name.clone(),
+                reason,
+            },
+        }
     }
 }
 
@@ -414,6 +471,14 @@ mod tests {
         };
 
         assert!(price_data_from_item_update(&item).is_err());
+        assert!(
+            matches!(
+                PriceEvent::from(&item),
+                PriceEvent::Unreadable { item_name: Some(name), reason }
+                    if name == "PRICE:CS.D.EURUSD.MINI.IP" && reason.contains("NOT_A_FLAG")
+            ),
+            "the event keeps the item and the reason"
+        );
         // The `From` impl degrades to the default: metadata from the source
         // update is discarded (matching the pre-refactor silent-default path).
         let data = PriceData::from(&item);
