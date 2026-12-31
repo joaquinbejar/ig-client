@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.24.2] - 2026-12-31
+
+### Added
+
+- `last_forbidden_body` on `Client` and `HttpClient`: the first 2048 characters of the
+  body of the last 403 returned as `AppError::Unexpected`. A 403 without an `errorCode`
+  gives its reason nowhere else. The error does not change and the body is never logged.
+
 ## [0.24.1] - 2026-12-30
 
 ### Added

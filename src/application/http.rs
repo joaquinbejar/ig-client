@@ -146,14 +146,25 @@ fn ig_error_code(body: &str) -> Option<String> {
     plausible.then(|| code.to_string())
 }
 
-/// IG's code in the last 401 that became [`AppError::Unauthorized`], with its time;
-/// `None` inside when that answer carried none.
-#[derive(Default)]
-pub(crate) struct LastUnauthorized(StdMutex<Option<(Instant, Option<String>)>>);
+/// The most characters kept of the body of a 403.
+const FORBIDDEN_BODY_MAX: usize = 2048;
 
-impl LastUnauthorized {
-    fn record(&self, code: Option<String>) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), code));
+/// What the last answers that refused a request said, for the caller to read.
+#[derive(Default)]
+pub(crate) struct Refusals {
+    /// IG's code in the last 401 that became [`AppError::Unauthorized`].
+    pub(crate) unauthorized: LastRefusal,
+    /// The body of the last 403 that became `Unexpected(FORBIDDEN)`.
+    pub(crate) forbidden: LastRefusal,
+}
+
+/// One text of an answer, with its time; `None` inside when that answer carried none.
+#[derive(Default)]
+pub(crate) struct LastRefusal(StdMutex<Option<(Instant, Option<String>)>>);
+
+impl LastRefusal {
+    fn record(&self, text: Option<String>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), text));
     }
 
     pub(crate) fn get(&self) -> Option<(Instant, Option<String>)> {
@@ -1165,7 +1176,7 @@ impl HttpClient {
             body,
             retry,
             true,
-            Some(slot.auth.last_unauthorized()),
+            Some(slot.auth.refusals()),
         )
         .await
     }
@@ -1352,9 +1363,29 @@ impl HttpClient {
     pub fn last_unauthorized_code(&self) -> Option<String> {
         self.pool
             .iter()
-            .filter_map(|slot| slot.auth.last_unauthorized().get())
+            .filter_map(|slot| slot.auth.refusals().unauthorized.get())
             .max_by_key(|(at, _)| *at)
             .and_then(|(_, code)| code)
+    }
+
+    /// The body of the last 403 that a request or login of any key of this client
+    /// returned as `AppError::Unexpected(StatusCode::FORBIDDEN)`, cut to its first
+    /// 2048 characters; `None` when there was none or it had no body.
+    ///
+    /// Such a 403 may carry no `errorCode`, or come from a proxy in front of IG: the
+    /// body is then the only reason given. This crate never logs it, and it is text of
+    /// the server as it came: clean it before writing it anywhere. An allowance has its
+    /// own error and is not kept here.
+    ///
+    /// Read it right after the error: with concurrent requests a later 403 replaces
+    /// it, and a success does not clear it.
+    #[must_use]
+    pub fn last_forbidden_body(&self) -> Option<String> {
+        self.pool
+            .iter()
+            .filter_map(|slot| slot.auth.refusals().forbidden.get())
+            .max_by_key(|(at, _)| *at)
+            .and_then(|(_, body)| body)
     }
 
     /// Gets Auth reference
@@ -1644,7 +1675,7 @@ pub async fn make_http_request_paced<B: Serialize>(
     .await
 }
 
-/// [`make_http_request_paced`], which also keeps in `unauthorized` the code of a 401.
+/// [`make_http_request_paced`], which also keeps in `refusals` what a 401 or a 403 said.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_paced<B: Serialize>(
     client: &Client,
@@ -1655,7 +1686,7 @@ pub(crate) async fn send_paced<B: Serialize>(
     body: &Option<B>,
     retry_config: RetryConfig,
     reserved: bool,
-    unauthorized: Option<&LastUnauthorized>,
+    refusals: Option<&Refusals>,
 ) -> Result<Response, AppError> {
     let rate_limiter = pacing.key;
     let max_retries = retry_config.max_retries();
@@ -1749,6 +1780,12 @@ pub(crate) async fn send_paced<B: Serialize>(
                         error_code = error_code.as_deref().unwrap_or("-"),
                         "forbidden"
                     );
+                    if let Some(refusals) = refusals {
+                        let body: String = body_text.chars().take(FORBIDDEN_BODY_MAX).collect();
+                        refusals
+                            .forbidden
+                            .record((!body.is_empty()).then_some(body));
+                    }
                     return Err(AppError::Unexpected(status));
                 }
             }
@@ -1764,8 +1801,8 @@ pub(crate) async fn send_paced<B: Serialize>(
                     error_code = error_code.as_deref().unwrap_or("-"),
                     "unauthorized"
                 );
-                if let Some(unauthorized) = unauthorized {
-                    unauthorized.record(error_code);
+                if let Some(refusals) = refusals {
+                    refusals.unauthorized.record(error_code);
                 }
                 return Err(AppError::Unauthorized);
             }
