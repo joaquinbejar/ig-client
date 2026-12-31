@@ -1,6 +1,6 @@
 [package]
 name = "ig-client"
-version = "0.24.2"
+version = "0.24.3"
 edition = "2024"
 rust-version = "1.99"
 authors = ["Joaquin Bejar <jb@taunais.com>"]

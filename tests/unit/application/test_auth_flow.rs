@@ -380,6 +380,60 @@ async fn test_a_forbidden_request_keeps_the_start_of_its_body() {
     }
 }
 
+/// The status and the body of every refused request are kept, and a later one replaces
+/// them also when it has no body. The body of the last 403 stays readable on its own.
+#[tokio::test]
+async fn test_a_refused_request_keeps_its_status_and_the_start_of_its_body() {
+    const CODED: &str = r#"{"errorCode":"validation.invalid.request.epic"}"#;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/session"))
+        .respond_with(
+            json_ok(V2_BODY)
+                .insert_header("CST", "FAKE-CST")
+                .insert_header("X-SECURITY-TOKEN", "FAKE-XST"),
+        )
+        .mount(&server)
+        .await;
+    let answers = [
+        (400, Some(CODED.to_owned())),
+        (400, None),
+        (403, Some("<html>refused</html>".to_owned())),
+        (400, Some("é".repeat(3000))),
+    ];
+    for (status, body) in &answers {
+        let answer = ResponseTemplate::new(*status);
+        let answer = match body {
+            Some(body) => answer.set_body_raw(body.clone(), "text/plain"),
+            None => answer,
+        };
+        Mock::given(method("GET"))
+            .and(path("/accounts"))
+            .respond_with(answer)
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+    }
+    let client = HttpClient::new_lazy(test_config(&server.uri(), 2))
+        .expect("client construction should succeed");
+    assert_eq!(client.last_refused_body(), None);
+    for (status, body) in answers {
+        let answer: Result<serde_json::Value, AppError> = client.get("accounts", Some(1)).await;
+        assert!(matches!(
+            answer,
+            Err(AppError::Unexpected(refused)) if refused.as_u16() == status
+        ));
+        let (kept, text) = client.last_refused_body().expect("a refusal is kept");
+        assert_eq!(kept.as_u16(), status);
+        let expected: String = body.unwrap_or_default().chars().take(2048).collect();
+        assert_eq!(text, expected);
+    }
+    assert_eq!(
+        client.last_forbidden_body().as_deref(),
+        Some("<html>refused</html>")
+    );
+}
+
 #[tokio::test]
 async fn test_login_v2_missing_cst_header_yields_missing_session_token() {
     let server = MockServer::start().await;
