@@ -338,6 +338,48 @@ async fn test_a_refused_request_keeps_the_error_code_of_ig() {
     );
 }
 
+/// The body of a 403 is kept, cut, whether or not it has a code; one without a body does
+/// not leave the body of an earlier one.
+#[tokio::test]
+async fn test_a_forbidden_request_keeps_the_start_of_its_body() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/session"))
+        .respond_with(
+            json_ok(V2_BODY)
+                .insert_header("CST", "FAKE-CST")
+                .insert_header("X-SECURITY-TOKEN", "FAKE-XST"),
+        )
+        .mount(&server)
+        .await;
+    let page = format!("<html>{}</html>", "é".repeat(3000));
+    for body in [Some(page.clone()), None] {
+        let answer = ResponseTemplate::new(403);
+        let answer = match body {
+            Some(body) => answer.set_body_raw(body, "text/html"),
+            None => answer,
+        };
+        Mock::given(method("GET"))
+            .and(path("/accounts"))
+            .respond_with(answer)
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+    }
+    let client = HttpClient::new_lazy(test_config(&server.uri(), 2))
+        .expect("client construction should succeed");
+    assert_eq!(client.last_forbidden_body(), None);
+    let expected: String = page.chars().take(2048).collect();
+    for kept in [Some(expected), None] {
+        let answer: Result<serde_json::Value, AppError> = client.get("accounts", Some(1)).await;
+        assert!(matches!(
+            answer,
+            Err(AppError::Unexpected(status)) if status.as_u16() == 403
+        ));
+        assert_eq!(client.last_forbidden_body(), kept);
+    }
+}
+
 #[tokio::test]
 async fn test_login_v2_missing_cst_header_yields_missing_session_token() {
     let server = MockServer::start().await;

@@ -13,7 +13,7 @@
 //! - Automatic re-authentication when tokens expire
 
 use crate::application::config::Config;
-use crate::application::http::{LastUnauthorized, Pacing, send_paced};
+use crate::application::http::{Pacing, Refusals, send_paced};
 use crate::application::rate_limiter::RateLimiter;
 use crate::constants::USER_AGENT;
 use crate::error::{AppError, AuthError};
@@ -230,7 +230,7 @@ pub struct Auth {
     /// Budget shared with every other key of the account, charged on each
     /// `/session` call just as it is on data requests: IG counts a login too.
     account_limiter: Option<RateLimiter>,
-    last_unauthorized: LastUnauthorized,
+    refusals: Refusals,
 }
 
 impl Auth {
@@ -243,11 +243,11 @@ impl Auth {
     /// clear it.
     #[must_use]
     pub fn last_unauthorized_code(&self) -> Option<String> {
-        self.last_unauthorized.get().and_then(|(_, code)| code)
+        self.refusals.unauthorized.get().and_then(|(_, code)| code)
     }
 
-    pub(crate) fn last_unauthorized(&self) -> &LastUnauthorized {
-        &self.last_unauthorized
+    pub(crate) fn refusals(&self) -> &Refusals {
+        &self.refusals
     }
 
     /// Creates a new Auth instance, returning an error if the HTTP client
@@ -322,7 +322,7 @@ impl Auth {
             selected_account: Arc::new(StdMutex::new(initial_account)),
             rate_limiter,
             account_limiter: None,
-            last_unauthorized: LastUnauthorized::default(),
+            refusals: Refusals::default(),
         })
     }
 
@@ -445,7 +445,7 @@ impl Auth {
             &None::<serde_json::Value>,
             RetryConfig::default(),
             false,
-            Some(&self.last_unauthorized),
+            Some(&self.refusals),
         )
         .await?;
         let header = |name: &str| {
@@ -660,7 +660,7 @@ impl Auth {
             &Some(body),
             RetryConfig::default(),
             false,
-            Some(&self.last_unauthorized),
+            Some(&self.refusals),
         )
         .await?;
 
@@ -755,7 +755,7 @@ impl Auth {
             &Some(body),
             RetryConfig::default(),
             false,
-            Some(&self.last_unauthorized),
+            Some(&self.refusals),
         )
         .await?;
 
@@ -1096,7 +1096,7 @@ impl Auth {
             &Some(body),
             RetryConfig::default(),
             false,
-            Some(&self.last_unauthorized),
+            Some(&self.refusals),
         )
         .await?;
 
@@ -1236,7 +1236,7 @@ impl Auth {
             &None::<()>,
             RetryConfig::default(),
             false,
-            Some(&self.last_unauthorized),
+            Some(&self.refusals),
         )
         .await
         {

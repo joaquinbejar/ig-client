@@ -619,6 +619,15 @@ impl Client {
         self.http_client.last_unauthorized_code()
     }
 
+    /// The body of the last 403 returned as `AppError::Unexpected(StatusCode::FORBIDDEN)`.
+    ///
+    /// Delegates to [`HttpClient::last_forbidden_body`], which says when it is
+    /// `None`, when to read it and what to mind before writing it to a log.
+    #[must_use]
+    pub fn last_forbidden_body(&self) -> Option<String> {
+        self.http_client.last_forbidden_body()
+    }
+
     /// Switches every subsequent request to a different trading account.
     ///
     /// Delegates to [`HttpClient::switch_account`]. A service holding one client
