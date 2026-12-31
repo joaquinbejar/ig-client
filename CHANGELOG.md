@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+## [0.24.4] - 2026-12-31
+
+### Fixed
+
+- The body of a 401 or a 403 is waited for ten seconds at most. The wait had no limit, so
+  an answer whose body never ended held the request forever (#181).
+- What arrived of that body before the limit or a failed read is kept and decides the
+  error. It was dropped, so an allowance or an expired token could look like an ordinary
+  refusal, with nothing in `last_forbidden_body` and `last_refused_body` (#181).
+
+### Changed
+
+- The body of a 401 or a 403 is read as UTF-8, as that of any other 4xx, whatever charset
+  its header names (#181).
+
 ## [0.24.3] - 2026-12-31
 
 ### Added
