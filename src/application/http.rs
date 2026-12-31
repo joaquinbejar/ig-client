@@ -153,22 +153,24 @@ const REFUSED_BODY_MAX: usize = 2048;
 /// that it failed, so a slow body must not hold the caller.
 const REFUSED_BODY_WAIT: Duration = Duration::from_secs(2);
 
-/// The start of a body, as much as arrives in [`REFUSED_BODY_WAIT`].
-async fn start_of_body(mut response: Response) -> String {
+/// The longest that the body of a 401 or a 403 is waited for. It decides which error is
+/// returned, so it gets longer than [`REFUSED_BODY_WAIT`]: an allowance or an expired
+/// token whose code arrives late must not look like an ordinary refusal.
+const DECIDING_BODY_WAIT: Duration = Duration::from_secs(10);
+
+/// The start of a body: what arrives within `wait`, until it ends, its read fails or it
+/// has `enough` bytes. What arrived before a failure or the limit is kept.
+async fn start_of_body(mut response: Response, wait: Duration, enough: usize) -> String {
     let mut bytes = Vec::new();
     let reading = async {
-        // A character takes at most four bytes.
-        while bytes.len() < REFUSED_BODY_MAX * 4 {
+        while bytes.len() < enough {
             match response.chunk().await {
                 Ok(Some(chunk)) => bytes.extend_from_slice(&chunk),
                 Ok(None) | Err(_) => break,
             }
         }
     };
-    if tokio::time::timeout(REFUSED_BODY_WAIT, reading)
-        .await
-        .is_err()
-    {
+    if tokio::time::timeout(wait, reading).await.is_err() {
         debug!("the body of a refused request did not end in time");
     }
     String::from_utf8_lossy(&bytes).into_owned()
@@ -1414,7 +1416,8 @@ impl HttpClient {
     /// Such a 403 may carry no `errorCode`, or come from a proxy in front of IG: the
     /// body is then the only reason given. This crate never logs it, and it is text of
     /// the server as it came: clean it before writing it anywhere. An allowance has its
-    /// own error and is not kept here.
+    /// own error and is not kept here. When the body does not end within ten seconds, or
+    /// its read fails, this is what had arrived.
     ///
     /// Read it right after the error: with concurrent requests a later 403 replaces
     /// it, and a success does not clear it.
@@ -1799,7 +1802,7 @@ pub(crate) async fn send_paced<B: Serialize>(
         // else goes through the pure `classify_status` helper.
         let retryable_err: AppError = match status {
             StatusCode::FORBIDDEN => {
-                let body_text = response.text().await.unwrap_or_default();
+                let body_text = start_of_body(response, DECIDING_BODY_WAIT, usize::MAX).await;
 
                 // Historical data allowance is a weekly quota (default 10,000 data points).
                 // Retrying is pointless — fail fast and let the caller decide.
@@ -1844,7 +1847,7 @@ pub(crate) async fn send_paced<B: Serialize>(
                 }
             }
             StatusCode::UNAUTHORIZED => {
-                let body_text = response.text().await.unwrap_or_default();
+                let body_text = start_of_body(response, DECIDING_BODY_WAIT, usize::MAX).await;
                 if body_text.contains("oauth-token-invalid") {
                     // Surface to the caller so it can refresh the token and replay.
                     return Err(AppError::OAuthTokenExpired);
@@ -1878,7 +1881,9 @@ pub(crate) async fn send_paced<B: Serialize>(
                     }
                 }
                 StatusClass::Permanent if other.is_client_error() => {
-                    let body = start_of_body(response).await;
+                    // A character takes at most four bytes.
+                    let body =
+                        start_of_body(response, REFUSED_BODY_WAIT, REFUSED_BODY_MAX * 4).await;
                     error!(
                         status = ?other,
                         error_code = ig_error_code(&body).as_deref().unwrap_or("-"),
@@ -2037,57 +2042,139 @@ mod tests {
 
     const BASE: &str = "https://demo-api.ig.com/gateway/deal";
 
-    /// A body that never ends does not hold the request: what arrived is kept.
-    #[tokio::test]
-    async fn test_a_refused_request_does_not_wait_for_a_body_that_never_ends() {
+    /// Sends one request to a server that answers `status` with the start of a body that
+    /// never ends. Returns the error, what was kept and how long it took on the paused clock.
+    async fn refused_with_an_endless_body(
+        status: &str,
+        start: &str,
+    ) -> (crate::error::AppError, super::Refusals, Duration) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("a local port");
         let address = listener.local_addr().expect("its address");
+        let answer = format!("HTTP/1.1 {status}\r\nContent-Length: 1000\r\n\r\n{start}");
+        // An unbounded read must fail the test, not hang it: the server hangs up after 20 s
+        // of real time. The paused clock would skip a tokio timer here.
+        let (hang_up, hung_up) = tokio::sync::oneshot::channel::<()>();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(20));
+            drop(hang_up);
+        });
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.expect("one request");
             let mut request = [0_u8; 4096];
             let _ = socket.read(&mut request).await;
             socket
-                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 100\r\n\r\nstart")
+                .write_all(answer.as_bytes())
                 .await
                 .expect("the start of the answer");
-            std::future::pending::<()>().await;
+            let _ = hung_up.await;
         });
         let refusals = super::Refusals::default();
-        let answer = tokio::time::timeout(
-            Duration::from_secs(20),
-            super::send_paced(
-                &reqwest::Client::new(),
-                super::Pacing {
-                    key: &RateLimiter::new(&crate::application::config::RateLimiterConfig {
-                        max_requests: 60,
-                        period_seconds: 60,
-                        burst_size: 10,
-                    }),
-                    account: None,
-                },
-                Method::GET,
-                &format!("http://{address}/accounts"),
-                Vec::new(),
-                &None::<()>,
-                crate::model::retry::RetryConfig::default(),
-                false,
-                Some(&refusals),
-            ),
+        let began = tokio::time::Instant::now();
+        let error = super::send_paced(
+            &reqwest::Client::new(),
+            super::Pacing {
+                key: &RateLimiter::new(&crate::application::config::RateLimiterConfig {
+                    max_requests: 60,
+                    period_seconds: 60,
+                    burst_size: 10,
+                }),
+                account: None,
+            },
+            Method::GET,
+            &format!("http://{address}/accounts"),
+            Vec::new(),
+            &None::<()>,
+            crate::model::retry::RetryConfig::default(),
+            false,
+            Some(&refusals),
         )
         .await
-        .expect("the body does not hold the request");
+        .expect_err("the request is refused");
+        let took = began.elapsed();
+        server.abort();
+        (error, refusals, took)
+    }
+
+    /// A body that never ends does not hold the request: what arrived is kept.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_refused_request_does_not_wait_for_a_body_that_never_ends() {
+        let (error, refusals, took) =
+            refused_with_an_endless_body("400 Bad Request", "start").await;
         assert!(matches!(
-            answer,
-            Err(crate::error::AppError::Unexpected(StatusCode::BAD_REQUEST))
+            error,
+            crate::error::AppError::Unexpected(StatusCode::BAD_REQUEST)
         ));
         assert_eq!(
             refusals.refused.get().map(|(_, refused)| refused),
             Some((StatusCode::BAD_REQUEST, "start".to_owned()))
         );
-        server.abort();
+        assert!(took >= super::REFUSED_BODY_WAIT && took < super::DECIDING_BODY_WAIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_a_403_whose_body_never_ends_keeps_its_start() {
+        let (error, refusals, took) = refused_with_an_endless_body("403 Forbidden", "start").await;
+        assert!(matches!(
+            error,
+            crate::error::AppError::Unexpected(StatusCode::FORBIDDEN)
+        ));
+        assert_eq!(
+            refusals.forbidden.get().and_then(|(_, body)| body),
+            Some("start".to_owned())
+        );
+        assert_eq!(
+            refusals.refused.get().map(|(_, refused)| refused),
+            Some((StatusCode::FORBIDDEN, "start".to_owned()))
+        );
+        assert!(took >= super::DECIDING_BODY_WAIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_a_403_whose_body_never_ends_still_names_its_allowance() {
+        use crate::error::AppError;
+        type IsExpected = fn(&AppError) -> bool;
+        let cases: [(&str, IsExpected); 4] = [
+            ("exceeded-account-historical-data-allowance", |error| {
+                matches!(error, AppError::HistoricalDataAllowanceExceeded { .. })
+            }),
+            ("exceeded-api-key-allowance", |error| {
+                matches!(error, AppError::ApiKeyAllowanceExceeded)
+            }),
+            ("exceeded-account-trading-allowance", |error| {
+                matches!(error, AppError::TradingAllowanceExceeded)
+            }),
+            ("exceeded-account-allowance", |error| {
+                matches!(error, AppError::AccountAllowanceExceeded)
+            }),
+        ];
+        for (code, is_expected) in cases {
+            let start = format!(r#"{{"errorCode":"error.public-api.{code}""#);
+            let (error, refusals, _) = refused_with_an_endless_body("403 Forbidden", &start).await;
+            assert!(is_expected(&error), "{code}: {error:?}");
+            assert!(refusals.forbidden.get().is_none(), "{code}");
+            assert!(refusals.refused.get().is_none(), "{code}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_a_401_whose_body_never_ends_is_still_classified() {
+        use crate::error::AppError;
+        let (error, refusals, took) =
+            refused_with_an_endless_body("401 Unauthorized", "start").await;
+        assert!(matches!(error, AppError::Unauthorized));
+        assert_eq!(
+            refusals.unauthorized.get().map(|(_, code)| code),
+            Some(None)
+        );
+        assert!(took >= super::DECIDING_BODY_WAIT);
+
+        let start = r#"{"errorCode":"error.security.oauth-token-invalid""#;
+        let (error, refusals, _) = refused_with_an_endless_body("401 Unauthorized", start).await;
+        assert!(matches!(error, AppError::OAuthTokenExpired));
+        assert!(refusals.unauthorized.get().is_none());
     }
 
     #[test]
