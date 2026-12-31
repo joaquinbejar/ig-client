@@ -146,28 +146,67 @@ fn ig_error_code(body: &str) -> Option<String> {
     plausible.then(|| code.to_string())
 }
 
-/// The most characters kept of the body of a 403.
-const FORBIDDEN_BODY_MAX: usize = 2048;
+/// The most characters kept of the body of a refused request.
+const REFUSED_BODY_MAX: usize = 2048;
+
+/// The longest that the body of a refused request is waited for. Its status already says
+/// that it failed, so a slow body must not hold the caller.
+const REFUSED_BODY_WAIT: Duration = Duration::from_secs(2);
+
+/// The start of a body, as much as arrives in [`REFUSED_BODY_WAIT`].
+async fn start_of_body(mut response: Response) -> String {
+    let mut bytes = Vec::new();
+    let reading = async {
+        // A character takes at most four bytes.
+        while bytes.len() < REFUSED_BODY_MAX * 4 {
+            match response.chunk().await {
+                Ok(Some(chunk)) => bytes.extend_from_slice(&chunk),
+                Ok(None) | Err(_) => break,
+            }
+        }
+    };
+    if tokio::time::timeout(REFUSED_BODY_WAIT, reading)
+        .await
+        .is_err()
+    {
+        debug!("the body of a refused request did not end in time");
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
 
 /// What the last answers that refused a request said, for the caller to read.
 #[derive(Default)]
 pub(crate) struct Refusals {
     /// IG's code in the last 401 that became [`AppError::Unauthorized`].
-    pub(crate) unauthorized: LastRefusal,
+    pub(crate) unauthorized: LastRefusal<Option<String>>,
     /// The body of the last 403 that became `Unexpected(FORBIDDEN)`.
-    pub(crate) forbidden: LastRefusal,
+    pub(crate) forbidden: LastRefusal<Option<String>>,
+    /// The status and the body of the last 4xx that became `Unexpected`.
+    pub(crate) refused: LastRefusal<(StatusCode, String)>,
 }
 
-/// One text of an answer, with its time; `None` inside when that answer carried none.
-#[derive(Default)]
-pub(crate) struct LastRefusal(StdMutex<Option<(Instant, Option<String>)>>);
+impl Refusals {
+    /// Keep the start of the `body` of a 4xx returned as `Unexpected(status)`.
+    fn record_body(&self, status: StatusCode, body: &str) {
+        let body: String = body.chars().take(REFUSED_BODY_MAX).collect();
+        if status == StatusCode::FORBIDDEN {
+            self.forbidden
+                .record((!body.is_empty()).then(|| body.clone()));
+        }
+        self.refused.record((status, body));
+    }
+}
 
-impl LastRefusal {
-    fn record(&self, text: Option<String>) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), text));
+/// What one answer said, with its time.
+#[derive(Default)]
+pub(crate) struct LastRefusal<T>(StdMutex<Option<(Instant, T)>>);
+
+impl<T: Clone> LastRefusal<T> {
+    fn record(&self, said: T) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), said));
     }
 
-    pub(crate) fn get(&self) -> Option<(Instant, Option<String>)> {
+    pub(crate) fn get(&self) -> Option<(Instant, T)> {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1388,6 +1427,24 @@ impl HttpClient {
             .and_then(|(_, body)| body)
     }
 
+    /// The status and the body of the last 4xx that a request or login of any key of
+    /// this client returned as `AppError::Unexpected`; `None` when there was none.
+    ///
+    /// The body is cut to its first 2048 characters. It is empty when the answer had
+    /// none or did not send it in time. A 401, a 429 and the 403 of an allowance have
+    /// their own errors and are not kept here.
+    ///
+    /// The same care as with [`last_forbidden_body`](Self::last_forbidden_body)
+    /// applies: read it right after the error, and clean it before writing it anywhere.
+    #[must_use]
+    pub fn last_refused_body(&self) -> Option<(StatusCode, String)> {
+        self.pool
+            .iter()
+            .filter_map(|slot| slot.auth.refusals().refused.get())
+            .max_by_key(|(at, _)| *at)
+            .map(|(_, refused)| refused)
+    }
+
     /// Gets Auth reference
     ///
     /// This is the primary slot's `Auth`, which moves with the primary: the
@@ -1675,7 +1732,7 @@ pub async fn make_http_request_paced<B: Serialize>(
     .await
 }
 
-/// [`make_http_request_paced`], which also keeps in `refusals` what a 401 or a 403 said.
+/// [`make_http_request_paced`], which also keeps in `refusals` what a refused request was told.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_paced<B: Serialize>(
     client: &Client,
@@ -1781,10 +1838,7 @@ pub(crate) async fn send_paced<B: Serialize>(
                         "forbidden"
                     );
                     if let Some(refusals) = refusals {
-                        let body: String = body_text.chars().take(FORBIDDEN_BODY_MAX).collect();
-                        refusals
-                            .forbidden
-                            .record((!body.is_empty()).then_some(body));
+                        refusals.record_body(status, &body_text);
                     }
                     return Err(AppError::Unexpected(status));
                 }
@@ -1822,6 +1876,18 @@ pub(crate) async fn send_paced<B: Serialize>(
                         warn!(status = ?other, "server error");
                         AppError::Unexpected(other)
                     }
+                }
+                StatusClass::Permanent if other.is_client_error() => {
+                    let body = start_of_body(response).await;
+                    error!(
+                        status = ?other,
+                        error_code = ig_error_code(&body).as_deref().unwrap_or("-"),
+                        "request failed"
+                    );
+                    if let Some(refusals) = refusals {
+                        refusals.record_body(other, &body);
+                    }
+                    return Err(AppError::Unexpected(other));
                 }
                 StatusClass::Permanent => {
                     error!(status = ?other, "request failed");
@@ -1970,6 +2036,59 @@ mod tests {
     use reqwest::{Method, StatusCode};
 
     const BASE: &str = "https://demo-api.ig.com/gateway/deal";
+
+    /// A body that never ends does not hold the request: what arrived is kept.
+    #[tokio::test]
+    async fn test_a_refused_request_does_not_wait_for_a_body_that_never_ends() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a local port");
+        let address = listener.local_addr().expect("its address");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("one request");
+            let mut request = [0_u8; 4096];
+            let _ = socket.read(&mut request).await;
+            socket
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 100\r\n\r\nstart")
+                .await
+                .expect("the start of the answer");
+            std::future::pending::<()>().await;
+        });
+        let refusals = super::Refusals::default();
+        let answer = tokio::time::timeout(
+            Duration::from_secs(20),
+            super::send_paced(
+                &reqwest::Client::new(),
+                super::Pacing {
+                    key: &RateLimiter::new(&crate::application::config::RateLimiterConfig {
+                        max_requests: 60,
+                        period_seconds: 60,
+                        burst_size: 10,
+                    }),
+                    account: None,
+                },
+                Method::GET,
+                &format!("http://{address}/accounts"),
+                Vec::new(),
+                &None::<()>,
+                crate::model::retry::RetryConfig::default(),
+                false,
+                Some(&refusals),
+            ),
+        )
+        .await
+        .expect("the body does not hold the request");
+        assert!(matches!(
+            answer,
+            Err(crate::error::AppError::Unexpected(StatusCode::BAD_REQUEST))
+        ));
+        assert_eq!(
+            refusals.refused.get().map(|(_, refused)| refused),
+            Some((StatusCode::BAD_REQUEST, "start".to_owned()))
+        );
+        server.abort();
+    }
 
     #[test]
     fn test_ig_error_code_reads_the_code_and_nothing_else() {

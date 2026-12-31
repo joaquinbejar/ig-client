@@ -628,6 +628,15 @@ impl Client {
         self.http_client.last_forbidden_body()
     }
 
+    /// The status and the body of the last 4xx returned as `AppError::Unexpected`.
+    ///
+    /// Delegates to [`HttpClient::last_refused_body`], which says what is kept, when to
+    /// read it and what to mind before writing it to a log.
+    #[must_use]
+    pub fn last_refused_body(&self) -> Option<(reqwest::StatusCode, String)> {
+        self.http_client.last_refused_body()
+    }
+
     /// Switches every subsequent request to a different trading account.
     ///
     /// Delegates to [`HttpClient::switch_account`]. A service holding one client

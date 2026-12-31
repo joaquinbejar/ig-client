@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [0.24.3] - 2026-12-31
+
+### Added
+
+- `last_refused_body` on `Client` and `HttpClient`: the status and the first 2048
+  characters of the body of the last 4xx returned as `AppError::Unexpected`, a 400 as well
+  as a 403. `last_forbidden_body` does not change (#179).
+
+### Fixed
+
+- The log of a permanent 4xx says its `errorCode`, as the log of a 403 does. The body is
+  waited for two seconds at most and never logged. The error does not change (#179).
+
 ## [0.24.2] - 2026-12-31
 
 ### Added
